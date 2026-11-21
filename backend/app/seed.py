@@ -1,16 +1,8 @@
-"""
-Idempotent Database Seed Script
-Creates foundation records for Checkpoint 2:
-- 1 Sample Clinic ("City Public Health Clinic")
-- 1 Sample General Medicine Department ("GM")
-- 1 Sample Doctor ("Dr. Ananya Sharma")
-Safely re-runnable: Does NOT duplicate records when executed multiple times.
-Does NOT create fictional patient records.
-"""
-
+from __future__ import annotations
 import os
 import sys
 import uuid
+from typing import Optional
 
 # Ensure backend root is on path when run directly
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -23,7 +15,7 @@ from app.models.doctor import Doctor
 from app.utils.timezone import now_utc
 
 
-def seed_database(db: Session | None = None) -> dict:
+def seed_database(db: Optional[Session] = None) -> dict:
     close_after = False
     if db is None:
         db = SessionLocal()

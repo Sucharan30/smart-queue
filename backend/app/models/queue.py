@@ -1,5 +1,7 @@
+from __future__ import annotations
 import uuid
 from datetime import datetime, date
+from typing import Optional
 from sqlalchemy import (
     String,
     Text,
@@ -74,9 +76,9 @@ class QueueToken(Base):
     registration_time: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    called_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    consultation_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    called_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    consultation_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -102,14 +104,14 @@ class QueueEvent(Base):
     token_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("queue_tokens.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    previous_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    previous_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     new_status: Mapped[str] = mapped_column(String(30), nullable=False)
     event_type: Mapped[str] = mapped_column(String(50), nullable=False)  # e.g., TOKEN_CREATED
-    event_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    event_description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    created_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
     # Relationships
     token = relationship("QueueToken", back_populates="events")
@@ -127,7 +129,7 @@ class NotificationLog(Base):
     channel: Mapped[str] = mapped_column(String(30), nullable=False)  # WHATSAPP, SMS
     message_type: Mapped[str] = mapped_column(String(50), nullable=False)  # TOKEN_CONFIRMATION
     delivery_status: Mapped[str] = mapped_column(String(30), nullable=False, default="LOGGED")
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

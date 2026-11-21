@@ -1,17 +1,19 @@
+from __future__ import annotations
 import uuid
 from datetime import datetime, date
+from typing import Optional
 from pydantic import BaseModel, ConfigDict
 
 
 class TokenEventResponse(BaseModel):
     id: uuid.UUID
     token_id: uuid.UUID
-    previous_status: str | None = None
+    previous_status: Optional[str] = None
     new_status: str
     event_type: str
-    event_description: str | None = None
+    event_description: Optional[str] = None
     created_at: datetime
-    created_by: str | None = None
+    created_by: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -64,9 +66,9 @@ class TokenDetailResponse(BaseModel):
     patient_name: str
     patient_phone_masked: str
 
-    called_at: datetime | None = None
-    consultation_started_at: datetime | None = None
-    completed_at: datetime | None = None
+    called_at: Optional[datetime] = None
+    consultation_started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
 
