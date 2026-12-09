@@ -1,44 +1,49 @@
+from __future__ import annotations
 import re
+from typing import Tuple
+
+INDIAN_MOBILE_PATTERN = re.compile(r"^(?:\+91|91|0)?([6-9]\d{9})$")
+
+
+def validate_and_normalize_indian_phone(raw_phone: str) -> Tuple[bool, str, str]:
+    """
+    Validates and normalizes an Indian mobile number.
+    Accepts:
+    - 10-digit mobile starting with 6, 7, 8, or 9 (e.g. 9876543210)
+    - Leading 0 + 10-digit mobile starting with 6-9 (e.g. 09876543210)
+    - 91 + 10-digit mobile starting with 6-9 (e.g. 919876543210)
+    - +91 + 10-digit mobile starting with 6-9 (e.g. +919876543210)
+    Strips spaces, dashes, parentheses, and dots.
+    Returns: (is_valid, normalized_e164, error_message)
+    """
+    if not raw_phone or not isinstance(raw_phone, str):
+        return False, "", "Mobile number is required."
+
+    cleaned = re.sub(r"[\s\-\(\)\.]", "", raw_phone.strip())
+    if not cleaned:
+        return False, "", "Mobile number cannot be empty."
+
+    match = INDIAN_MOBILE_PATTERN.fullmatch(cleaned)
+    if not match:
+        return (
+            False,
+            "",
+            "Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9 (optional +91 or 0 prefix).",
+        )
+
+    local_ten = match.group(1)
+    return True, f"+91{local_ten}", ""
+
 
 def normalize_phone_number(raw_phone: str) -> str:
     """
-    Validates and normalizes phone number to international E.164-compatible standard.
-    Supports formats:
-    - 9876543210 (10 digits -> defaults to +91 Indian format for public hospital context)
-    - 09876543210 -> +919876543210
-    - +919876543210
-    - +14155552671
-    - Strips spaces, dashes, parentheses.
-    Raises ValueError on invalid phone numbers.
+    Validates and normalizes Indian mobile numbers to +91XXXXXXXXXX E.164 format.
+    Raises ValueError with a user-friendly message on invalid numbers.
     """
-    if not raw_phone or not isinstance(raw_phone, str):
-        raise ValueError("Phone number is required.")
-
-    cleaned = re.sub(r"[\s\-\(\)\.]", "", raw_phone.strip())
-
-    if not cleaned:
-        raise ValueError("Phone number cannot be empty.")
-
-    # Starts with '+' followed by 10 to 15 digits
-    if cleaned.startswith("+"):
-        digits = cleaned[1:]
-        if not digits.isdigit() or len(digits) < 10 or len(digits) > 15:
-            raise ValueError("International phone number must contain 10 to 15 digits after '+'.")
-        return cleaned
-
-    # Starts with '0' followed by 10 digits (e.g. 09876543210)
-    if cleaned.startswith("0") and len(cleaned) == 11 and cleaned.isdigit():
-        return f"+91{cleaned[1:]}"
-
-    # 10 digits without country code (default to +91)
-    if len(cleaned) == 10 and cleaned.isdigit():
-        return f"+91{cleaned}"
-
-    # 12 digits starting with 91 (e.g. 919876543210)
-    if len(cleaned) == 12 and cleaned.startswith("91") and cleaned.isdigit():
-        return f"+{cleaned}"
-
-    raise ValueError("Invalid phone number format. Please provide a valid 10-digit mobile number or full international format (e.g. +919876543210).")
+    is_valid, normalized, error_msg = validate_and_normalize_indian_phone(raw_phone)
+    if not is_valid:
+        raise ValueError(error_msg)
+    return normalized
 
 
 def mask_phone_number(phone: str) -> str:

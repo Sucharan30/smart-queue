@@ -15,6 +15,14 @@ from app.schemas.token import (
     RegistrationListItem,
     RegistrationListResponse,
 )
+from app.schemas.queue import (
+    QueuePositionResponse,
+    WaitingTimeResponse,
+    TokenActionResponse,
+    CallNextResponse,
+    QueuePatientItem,
+    DepartmentQueueResponse,
+)
 
 __all__ = [
     "HealthResponse",
@@ -35,4 +43,10 @@ __all__ = [
     "TokenDetailResponse",
     "RegistrationListItem",
     "RegistrationListResponse",
+    "QueuePositionResponse",
+    "WaitingTimeResponse",
+    "TokenActionResponse",
+    "CallNextResponse",
+    "QueuePatientItem",
+    "DepartmentQueueResponse",
 ]

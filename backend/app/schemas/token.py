@@ -1,8 +1,9 @@
 from __future__ import annotations
 import uuid
-from datetime import datetime, date
+from datetime import date
 from typing import Optional
 from pydantic import BaseModel, ConfigDict
+from app.utils.timezone import UTCDatetime, OptionalUTCDatetime
 
 
 class TokenEventResponse(BaseModel):
@@ -12,7 +13,7 @@ class TokenEventResponse(BaseModel):
     new_status: str
     event_type: str
     event_description: Optional[str] = None
-    created_at: datetime
+    created_at: UTCDatetime
     created_by: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
@@ -25,10 +26,11 @@ class RegistrationResponse(BaseModel):
     token_date: date
     status: str
     registration_source: str
-    registration_time: datetime
+    registration_time: UTCDatetime
 
     clinic_id: uuid.UUID
     clinic_name: str
+    clinic_timezone: str = "Asia/Kolkata"
 
     department_id: uuid.UUID
     department_name: str
@@ -55,9 +57,10 @@ class TokenDetailResponse(BaseModel):
     token_date: date
     status: str
     registration_source: str
-    registration_time: datetime
+    registration_time: UTCDatetime
 
     clinic_name: str
+    clinic_timezone: str = "Asia/Kolkata"
     department_name: str
     department_code: str
     doctor_name: str
@@ -66,9 +69,9 @@ class TokenDetailResponse(BaseModel):
     patient_name: str
     patient_phone_masked: str
 
-    called_at: Optional[datetime] = None
-    consultation_started_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
+    called_at: OptionalUTCDatetime = None
+    consultation_started_at: OptionalUTCDatetime = None
+    completed_at: OptionalUTCDatetime = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -80,7 +83,7 @@ class RegistrationListItem(BaseModel):
     token_date: date
     status: str
     registration_source: str
-    registration_time: datetime
+    registration_time: UTCDatetime
     clinic_name: str
     department_name: str
     doctor_name: str

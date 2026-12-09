@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     DB_NAME: str = "postgres"
     DB_SSL_MODE: str = "require"
 
+    # Queue Engine Configuration (Rule-Based Waiting-Time & Concurrency)
+    DEFAULT_CONSULTATION_MINUTES: int = 10
+    MIN_HISTORICAL_SAMPLES_FOR_AVG: int = 3
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

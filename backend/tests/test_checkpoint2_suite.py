@@ -443,7 +443,7 @@ def test_19_initial_queue_event_creation(db_session, sample_facility):
 
 
 def test_20_multiple_visits_by_same_patient(db_session, sample_facility):
-    """Test 20: Same patient identity is reused across multiple hospital visits."""
+    """Test 20: Same patient identity is reused across multiple hospital visits after completing prior visit."""
     c = sample_facility["clinic"]
     d = sample_facility["department"]
     doc = sample_facility["doctor"]
@@ -458,6 +458,12 @@ def test_20_multiple_visits_by_same_patient(db_session, sample_facility):
         registration_source="WEB",
     )
     res1 = TokenService.register_patient_and_issue_token(db_session, req1)
+
+    # Mark first visit completed before returning for another visit
+    tok1 = db_session.query(QueueToken).filter(QueueToken.id == res1.token_id).first()
+    tok1.status = "COMPLETED"
+    tok1.completed_at = now_utc()
+    db_session.commit()
 
     req2 = PatientRegisterRequest(
         full_name="Anil Kapoor",

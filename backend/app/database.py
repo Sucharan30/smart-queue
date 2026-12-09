@@ -1,22 +1,28 @@
+from __future__ import annotations
 import logging
 from typing import Generator, Dict, Any, Optional
 from sqlalchemy import create_engine, text, Engine
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from sqlalchemy.exc import OperationalError, InterfaceError, TimeoutError as SQLAlchemyTimeoutError
 from app.config import settings
 
 logger = logging.getLogger("smart_queue.database")
 
-# SQLAlchemy declarative base for future models (Checkpoint 2+)
+# SQLAlchemy declarative base for models
 Base = declarative_base()
 
 _engine: Optional[Engine] = None
 _SessionLocal = None
 
 
+class DatabaseUnavailableError(Exception):
+    """Raised when the database is unconfigured, unreachable, or times out."""
+
+
 def get_engine() -> Optional[Engine]:
     """
     Lazily creates and returns the SQLAlchemy Engine configured for Supabase.
-    Applies production-safe connection pooling, timeouts, and pre-ping checks.
+    Applies production-safe connection pooling, concise timeouts, and pre-ping checks.
     """
     global _engine, _SessionLocal
     if _engine is not None:
@@ -28,15 +34,15 @@ def get_engine() -> Optional[Engine]:
         return None
 
     try:
-        # Connection pooling optimized for Supabase (Session Pooler or Direct)
+        # Concise connect & pool timeouts prevent long hangs when Supabase is unreachable
         _engine = create_engine(
             db_url,
             pool_size=10,
             max_overflow=5,
-            pool_timeout=30,
+            pool_timeout=10,
             pool_recycle=1800,
             pool_pre_ping=True,
-            connect_args={"connect_timeout": 10}
+            connect_args={"connect_timeout": 5}
         )
         _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
         logger.info("SQLAlchemy engine initialized successfully with Psycopg 3.")
@@ -57,20 +63,25 @@ def SessionLocal() -> Session:
     """Convenience helper returning a database session from the initialized factory."""
     factory = get_session_factory()
     if factory is None:
-        raise RuntimeError("Database connection is not configured.")
+        raise DatabaseUnavailableError("Database connection is not configured.")
     return factory()
 
 
 def get_db() -> Generator[Session, None, None]:
     """
     FastAPI dependency that provides a database session per request
-    and ensures proper teardown.
+    and ensures proper teardown. Raises DatabaseUnavailableError when unconfigured.
     """
     session_factory = get_session_factory()
     if session_factory is None:
-        raise RuntimeError("Database connection is not configured.")
-    
-    db = session_factory()
+        raise DatabaseUnavailableError("Database connection is not configured.")
+
+    try:
+        db = session_factory()
+    except (OperationalError, InterfaceError, SQLAlchemyTimeoutError) as exc:
+        logger.error(f"Database session initialization failed: {type(exc).__name__}")
+        raise DatabaseUnavailableError("Unable to establish database session.") from exc
+
     try:
         yield db
     finally:
@@ -98,9 +109,9 @@ def check_database_connection() -> Dict[str, Any]:
                 "connected": True,
                 "message": "Supabase PostgreSQL connection active and responsive."
             }
-    except Exception:
-        # Never expose database password, connection string, or internal stack trace
-        logger.warning("Supabase database health check failed: unable to establish connection.")
+    except Exception as exc:
+        # Never expose database password, connection string, or internal stack trace to clients
+        logger.warning(f"Supabase database health check failed ({type(exc).__name__}).")
         return {
             "connected": False,
             "message": "Database service is unreachable or credentials are unverified."

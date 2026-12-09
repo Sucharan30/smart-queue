@@ -1,8 +1,9 @@
+from __future__ import annotations
 import uuid
 import threading
-from datetime import datetime, date
-from typing import Tuple, List, Optional
-from sqlalchemy import text, func, and_
+from datetime import date
+from typing import List, Optional, Dict, Any
+from sqlalchemy import text, func
 from sqlalchemy.orm import Session
 from fastapi import HTTPException, status
 
@@ -20,13 +21,44 @@ from app.schemas.token import (
     RegistrationListResponse,
 )
 from app.utils.phone import mask_phone_number
-from app.utils.timezone import get_clinic_date, now_utc
+from app.utils.timezone import get_clinic_date, now_utc, ensure_utc
 
 
 _sqlite_counter_lock = threading.Lock()
+_sqlite_registration_lock = threading.Lock()
+ACTIVE_DUPLICATE_STATUSES = ("WAITING", "APPROACHING", "CALLED", "READY", "IN_CONSULTATION")
 
 
 class TokenService:
+    @staticmethod
+    def _serialize_existing_token(
+        token: QueueToken,
+        clinic: Clinic,
+        department: Department,
+        doctor: Optional[Doctor],
+        patient: Patient,
+    ) -> Dict[str, Any]:
+        """Builds sanitized active token info for duplicate confirmation prompts."""
+        reg_time = ensure_utc(token.registration_time)
+        doc_name = token.doctor.name if token.doctor else (doctor.name if doctor else "Assigned Doctor")
+        return {
+            "token_id": str(token.id),
+            "token_number": token.token_number,
+            "status": token.status,
+            "token_date": token.token_date.isoformat(),
+            "registration_time": reg_time.isoformat() if reg_time else "",
+            "clinic_id": str(clinic.id),
+            "clinic_name": clinic.name,
+            "clinic_timezone": clinic.timezone or "Asia/Kolkata",
+            "department_id": str(department.id),
+            "department_name": department.name,
+            "department_code": department.code,
+            "doctor_id": str(token.doctor_id),
+            "doctor_name": doc_name,
+            "patient_name": patient.full_name,
+            "patient_phone_masked": mask_phone_number(patient.phone_number),
+        }
+
     @staticmethod
     def generate_next_sequence_number(
         db: Session, clinic_id: uuid.UUID, department_id: uuid.UUID, token_date: date
@@ -95,6 +127,184 @@ class TokenService:
                     return counter.last_sequence_number
 
     @staticmethod
+    def _execute_registration_tx(
+        db: Session,
+        request: PatientRegisterRequest,
+        clinic: Clinic,
+        department: Department,
+        doctor: Doctor,
+    ) -> RegistrationResponse:
+        """
+        Executes patient resolution, duplicate check BEFORE sequence increment,
+        atomic token issuance, and initial queue event logging.
+        """
+        normalized_name = request.full_name.strip()
+        bind = db.get_bind()
+
+        # Serialize concurrent registration requests for the same (phone, name) identity
+        if bind.dialect.name == "postgresql":
+            identity_key = f"{request.phone_number}|{normalized_name.lower()}"
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key));"),
+                {"key": identity_key},
+            )
+
+        # Match on (normalized phone_number AND case-insensitive full_name)
+        # Allows family members to share a phone number without merging identities.
+        patient_query = db.query(Patient).filter(
+            Patient.phone_number == request.phone_number,
+            func.lower(Patient.full_name) == normalized_name.lower(),
+        )
+        if bind.dialect.name == "postgresql":
+            patient_query = patient_query.with_for_update()
+
+        existing_patient = patient_query.first()
+        token_date = get_clinic_date(clinic.timezone)
+        now = now_utc()
+        has_duplicate_warning = False
+
+        if existing_patient:
+            active_tokens = (
+                db.query(QueueToken)
+                .filter(
+                    QueueToken.patient_id == existing_patient.id,
+                    QueueToken.clinic_id == clinic.id,
+                    QueueToken.department_id == department.id,
+                    QueueToken.token_date == token_date,
+                    QueueToken.status.in_(ACTIVE_DUPLICATE_STATUSES),
+                )
+                .order_by(QueueToken.sequence_number.desc())
+                .all()
+            )
+            latest_active = active_tokens[0] if active_tokens else None
+
+            if latest_active is not None:
+                # 1. Prevent silent duplicate registration BEFORE touching sequence counter
+                if not request.confirm_duplicate:
+                    existing_info = TokenService._serialize_existing_token(
+                        latest_active, clinic, department, doctor, existing_patient
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "DUPLICATE_ACTIVE_REGISTRATION",
+                            "message": (
+                                f"{existing_patient.full_name} already has an active token "
+                                f"({latest_active.token_number} - {latest_active.status}) in {department.name} today. "
+                                "Please confirm if you intend to register another visit."
+                            ),
+                            "existing_token": existing_info,
+                        },
+                    )
+
+                # 2. Prevent accidental extra token from stale double-click or confirmation retry
+                if (
+                    request.confirmed_existing_token_id is not None
+                    and latest_active.id != request.confirmed_existing_token_id
+                ):
+                    existing_info = TokenService._serialize_existing_token(
+                        latest_active, clinic, department, doctor, existing_patient
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "DUPLICATE_CONFIRMATION_STALE",
+                            "message": (
+                                f"Another active token ({latest_active.token_number}) was already issued for this patient. "
+                                "Additional token creation was blocked to prevent duplicates."
+                            ),
+                            "existing_token": existing_info,
+                        },
+                    )
+
+                has_duplicate_warning = True
+
+            patient = existing_patient
+            if patient.preferred_language != request.preferred_language:
+                patient.preferred_language = request.preferred_language
+                patient.updated_at = now
+        else:
+            patient = Patient(
+                id=uuid.uuid4(),
+                full_name=normalized_name,
+                phone_number=request.phone_number,
+                preferred_language=request.preferred_language,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(patient)
+            db.flush()
+
+        # 5. Concurrency-Safe Sequence & Token Number Generation
+        seq_num = TokenService.generate_next_sequence_number(
+            db=db, clinic_id=clinic.id, department_id=department.id, token_date=token_date
+        )
+        token_number_str = f"{department.code.upper()}-{seq_num:03d}"
+
+        # 6. Create QueueToken Record
+        token_id = uuid.uuid4()
+        token = QueueToken(
+            id=token_id,
+            clinic_id=clinic.id,
+            department_id=department.id,
+            doctor_id=doctor.id,
+            patient_id=patient.id,
+            token_date=token_date,
+            sequence_number=seq_num,
+            token_number=token_number_str,
+            registration_source=request.registration_source,
+            status="WAITING",
+            registration_time=now,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(token)
+
+        # 7. Create Initial QueueEvent
+        event_desc = f"Token issued via {request.registration_source}. Initial status: WAITING."
+        if has_duplicate_warning:
+            event_desc += " Explicitly confirmed repeat active visit."
+
+        event = QueueEvent(
+            id=uuid.uuid4(),
+            token_id=token_id,
+            previous_status=None,
+            new_status="WAITING",
+            event_type="TOKEN_CREATED",
+            event_description=event_desc,
+            created_at=now,
+            created_by=request.registration_source,
+        )
+        db.add(event)
+
+        # Commit all atomically
+        db.commit()
+
+        return RegistrationResponse(
+            token_id=token.id,
+            token_number=token.token_number,
+            sequence_number=token.sequence_number,
+            token_date=token.token_date,
+            status=token.status,
+            registration_source=token.registration_source,
+            registration_time=token.registration_time,
+            clinic_id=clinic.id,
+            clinic_name=clinic.name,
+            clinic_timezone=clinic.timezone or "Asia/Kolkata",
+            department_id=department.id,
+            department_name=department.name,
+            department_code=department.code,
+            doctor_id=doctor.id,
+            doctor_name=doctor.name,
+            patient_id=patient.id,
+            patient_name=patient.full_name,
+            patient_phone_masked=mask_phone_number(patient.phone_number),
+            preferred_language=patient.preferred_language,
+            duplicate_warning=has_duplicate_warning,
+            message="Patient registered successfully and queue token issued.",
+        )
+
+    @staticmethod
     def register_patient_and_issue_token(
         db: Session, request: PatientRegisterRequest
     ) -> RegistrationResponse:
@@ -102,10 +312,10 @@ class TokenService:
         Registers a walk-in patient and generates an initial queue token within an atomic transaction.
         Enforces:
         - Clinic, department, and doctor relationship integrity.
-        - Patient identity separation (distinct from visit/token; preserves multi-person phone sharing).
+        - Patient identity separation (preserves family phone sharing without merging).
+        - Safe duplicate confirmation before issuing a repeat active token.
         - Concurrency-safe daily sequence numbering.
-        - Initial QueueEvent creation.
-        - Complete rollback on error.
+        - Initial QueueEvent creation & complete rollback on error.
         """
         # 1. Validate Clinic
         clinic = db.query(Clinic).filter(Clinic.id == request.clinic_id).first()
@@ -161,117 +371,12 @@ class TokenService:
                 detail="Selected doctor is currently not available.",
             )
 
-        # 4. Patient Identity Policy
-        # Match on (normalized phone_number AND case-insensitive full_name)
-        # Allows multiple family members to share phone while retaining separate patient identities.
-        normalized_name = request.full_name.strip()
-        existing_patient = (
-            db.query(Patient)
-            .filter(
-                Patient.phone_number == request.phone_number,
-                func.lower(Patient.full_name) == normalized_name.lower(),
-            )
-            .first()
-        )
-
-        now = now_utc()
-        if existing_patient:
-            patient = existing_patient
-            # Update preferred language if changed
-            if patient.preferred_language != request.preferred_language:
-                patient.preferred_language = request.preferred_language
-                patient.updated_at = now
+        bind = db.get_bind()
+        if bind.dialect.name == "postgresql":
+            return TokenService._execute_registration_tx(db, request, clinic, department, doctor)
         else:
-            patient = Patient(
-                id=uuid.uuid4(),
-                full_name=normalized_name,
-                phone_number=request.phone_number,
-                preferred_language=request.preferred_language,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(patient)
-            db.flush()  # assign ID without committing outer transaction
-
-        # Derive token date based on clinic's configured timezone
-        token_date = get_clinic_date(clinic.timezone)
-
-        # Check for duplicate active registration on the same day for review
-        active_existing_token = (
-            db.query(QueueToken)
-            .filter(
-                QueueToken.patient_id == patient.id,
-                QueueToken.department_id == department.id,
-                QueueToken.token_date == token_date,
-                QueueToken.status.in_(["WAITING", "APPROACHING", "CALLED", "READY", "IN_CONSULTATION"]),
-            )
-            .first()
-        )
-        has_duplicate_warning = active_existing_token is not None
-
-        # 5. Concurrency-Safe Sequence & Token Number Generation
-        seq_num = TokenService.generate_next_sequence_number(
-            db=db, clinic_id=clinic.id, department_id=department.id, token_date=token_date
-        )
-        token_number_str = f"{department.code.upper()}-{seq_num:03d}"
-
-        # 6. Create QueueToken Record
-        token_id = uuid.uuid4()
-        token = QueueToken(
-            id=token_id,
-            clinic_id=clinic.id,
-            department_id=department.id,
-            doctor_id=doctor.id,
-            patient_id=patient.id,
-            token_date=token_date,
-            sequence_number=seq_num,
-            token_number=token_number_str,
-            registration_source=request.registration_source,
-            status="WAITING",
-            registration_time=now,
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(token)
-
-        # 7. Create Initial QueueEvent
-        event = QueueEvent(
-            id=uuid.uuid4(),
-            token_id=token_id,
-            previous_status=None,
-            new_status="WAITING",
-            event_type="TOKEN_CREATED",
-            event_description=f"Token issued via {request.registration_source}. Initial status: WAITING.",
-            created_at=now,
-            created_by=request.registration_source,
-        )
-        db.add(event)
-
-        # Commit all atomically
-        db.commit()
-
-        return RegistrationResponse(
-            token_id=token.id,
-            token_number=token.token_number,
-            sequence_number=token.sequence_number,
-            token_date=token.token_date,
-            status=token.status,
-            registration_source=token.registration_source,
-            registration_time=token.registration_time,
-            clinic_id=clinic.id,
-            clinic_name=clinic.name,
-            department_id=department.id,
-            department_name=department.name,
-            department_code=department.code,
-            doctor_id=doctor.id,
-            doctor_name=doctor.name,
-            patient_id=patient.id,
-            patient_name=patient.full_name,
-            patient_phone_masked=mask_phone_number(patient.phone_number),
-            preferred_language=patient.preferred_language,
-            duplicate_warning=has_duplicate_warning,
-            message="Patient registered successfully and queue token issued.",
-        )
+            with _sqlite_registration_lock:
+                return TokenService._execute_registration_tx(db, request, clinic, department, doctor)
 
     @staticmethod
     def get_token_by_id(db: Session, token_id: uuid.UUID) -> TokenDetailResponse:
@@ -292,6 +397,7 @@ class TokenService:
             registration_source=token.registration_source,
             registration_time=token.registration_time,
             clinic_name=token.clinic.name,
+            clinic_timezone=token.clinic.timezone or "Asia/Kolkata",
             department_name=token.department.name,
             department_code=token.department.code,
             doctor_name=token.doctor.name,
