@@ -13,6 +13,7 @@ class TokenEventResponse(BaseModel):
     new_status: str
     event_type: str
     event_description: Optional[str] = None
+    reason: Optional[str] = None
     created_at: UTCDatetime
     created_by: Optional[str] = None
 
@@ -25,6 +26,7 @@ class RegistrationResponse(BaseModel):
     sequence_number: int
     token_date: date
     status: str
+    priority_level: int = 0
     registration_source: str
     registration_time: UTCDatetime
 
@@ -56,6 +58,7 @@ class TokenDetailResponse(BaseModel):
     sequence_number: int
     token_date: date
     status: str
+    priority_level: int = 0
     registration_source: str
     registration_time: UTCDatetime
 
@@ -72,6 +75,9 @@ class TokenDetailResponse(BaseModel):
     called_at: OptionalUTCDatetime = None
     consultation_started_at: OptionalUTCDatetime = None
     completed_at: OptionalUTCDatetime = None
+    missed_at: OptionalUTCDatetime = None
+    cancelled_at: OptionalUTCDatetime = None
+    reentered_at: OptionalUTCDatetime = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -82,6 +88,7 @@ class RegistrationListItem(BaseModel):
     sequence_number: int
     token_date: date
     status: str
+    priority_level: int = 0
     registration_source: str
     registration_time: UTCDatetime
     clinic_name: str
@@ -98,4 +105,3 @@ class RegistrationListResponse(BaseModel):
     total: int
     page: int
     page_size: int
-    total_pages: int

@@ -272,4 +272,178 @@ export const callNextPatient = async (departmentId) => {
   return response.data;
 };
 
+export const lookupTokenTracking = async (tokenNumber, filters = {}) => {
+  const params = { token_number: tokenNumber };
+  if (filters.clinicId) params.clinic_id = filters.clinicId;
+  if (filters.departmentId) params.department_id = filters.departmentId;
+  if (filters.date) params.date = filters.date;
+  const response = await apiClient.get('/api/tokens/lookup', { params });
+  return response.data;
+};
+
+export const trackTokenSummary = async (tokenId) => {
+  const response = await apiClient.get(`/api/tokens/${tokenId}/track`);
+  return response.data;
+};
+
+// ---------------------------------------------------------------------------
+// Checkpoint 4, 5 & 6: Auth Session Interceptor, Resilience & Admin APIs
+// ---------------------------------------------------------------------------
+
+export const AUTH_TOKEN_STORAGE_KEY = 'cow_staff_jwt';
+export const AUTH_USER_STORAGE_KEY = 'cow_staff_user';
+
+const authExpiredListeners = new Set();
+
+export function subscribeAuthExpired(callback) {
+  authExpiredListeners.add(callback);
+  return () => authExpiredListeners.delete(callback);
+}
+
+apiClient.interceptors.request.use((config) => {
+  try {
+    if (typeof window !== 'undefined') {
+      const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+      if (token) {
+        config.headers = config.headers || {};
+        if (!config.headers.Authorization) {
+          config.headers.Authorization = `Bearer ${token}`;
+        }
+      }
+    }
+  } catch {
+    // Ignore storage access errors in headless test runners
+  }
+  return config;
+});
+
+apiClient.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const reqUrl = String(error?.config?.url || '');
+    if (
+      error?.response?.status === 401 &&
+      !reqUrl.includes('/api/auth/login')
+    ) {
+      authExpiredListeners.forEach((cb) => {
+        try {
+          cb();
+        } catch {
+          // Ignore callback error
+        }
+      });
+    }
+    return Promise.reject(error);
+  }
+);
+
+export const staffLogin = async (username, password) => {
+  const response = await apiClient.post('/api/auth/login', { username, password });
+  return response.data;
+};
+
+export const staffLogout = async () => {
+  const response = await apiClient.post('/api/auth/logout');
+  return response.data;
+};
+
+export const getStaffMe = async () => {
+  const response = await apiClient.get('/api/auth/me');
+  return response.data;
+};
+
+export const markPatientMissed = async (tokenId, payload = {}) => {
+  const response = await apiClient.post(`/api/tokens/${tokenId}/miss`, payload);
+  return response.data;
+};
+
+export const reenterMissedToken = async (tokenId, payload = {}) => {
+  const response = await apiClient.post(`/api/tokens/${tokenId}/reenter`, payload);
+  return response.data;
+};
+
+export const cancelQueueToken = async (tokenId, reason) => {
+  const response = await apiClient.post(`/api/tokens/${tokenId}/cancel`, { reason });
+  return response.data;
+};
+
+export const assignEmergencyPriority = async (tokenId, reason) => {
+  const response = await apiClient.post(`/api/tokens/${tokenId}/emergency`, { reason });
+  return response.data;
+};
+
+export const removeEmergencyPriority = async (tokenId, reason = 'Urgency resolved') => {
+  const response = await apiClient.delete(`/api/tokens/${tokenId}/emergency`, {
+    data: { reason },
+  });
+  return response.data;
+};
+
+export const pauseDepartmentQueue = async (departmentId, reason) => {
+  const response = await apiClient.post(`/api/queues/${departmentId}/pause`, { reason });
+  return response.data;
+};
+
+export const resumeDepartmentQueue = async (departmentId) => {
+  const response = await apiClient.post(`/api/queues/${departmentId}/resume`);
+  return response.data;
+};
+
+export const updateDoctorAvailability = async (doctorId, payload) => {
+  const response = await apiClient.patch(`/api/doctors/${doctorId}/availability`, payload);
+  return response.data;
+};
+
+export const getDoctorAvailabilityHistory = async (doctorId) => {
+  const response = await apiClient.get(`/api/doctors/${doctorId}/availability-history`);
+  return response.data;
+};
+
+export const getOperationalSettings = async (params = {}) => {
+  const response = await apiClient.get('/api/settings/operational', { params });
+  return response.data;
+};
+
+export const updateOperationalSettings = async (payload) => {
+  const response = await apiClient.patch('/api/settings/operational', payload);
+  return response.data;
+};
+
+export const getTokenNotifications = async (tokenId) => {
+  const response = await apiClient.get(`/api/tokens/${tokenId}/notifications`);
+  return response.data;
+};
+
+export const getFailedNotifications = async (limit = 50) => {
+  const response = await apiClient.get('/api/staff/notifications/failed', { params: { limit } });
+  return response.data;
+};
+
+export const retryFailedNotification = async (notificationId, clearSimulationFailure = true) => {
+  const response = await apiClient.post(`/api/staff/notifications/${notificationId}/retry`, {
+    clear_simulation_failure: clearSimulationFailure,
+  });
+  return response.data;
+};
+
+export const getAuditLogs = async (params = {}) => {
+  const response = await apiClient.get('/api/admin/audit-logs', { params });
+  return response.data;
+};
+
+export const getStaffUsers = async () => {
+  const response = await apiClient.get('/api/admin/staff-users');
+  return response.data;
+};
+
+export const createStaffUser = async (payload) => {
+  const response = await apiClient.post('/api/admin/staff-users', payload);
+  return response.data;
+};
+
+export const updateStaffUser = async (userId, payload) => {
+  const response = await apiClient.patch(`/api/admin/staff-users/${userId}`, payload);
+  return response.data;
+};
+
 export default apiClient;

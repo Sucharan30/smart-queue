@@ -49,6 +49,7 @@ class QueueToken(Base):
         UniqueConstraint("clinic_id", "department_id", "token_date", "sequence_number", name="uq_token_dept_date_seq"),
         UniqueConstraint("clinic_id", "department_id", "token_date", "token_number", name="uq_token_dept_date_number"),
         Index("ix_token_queue_lookup", "clinic_id", "department_id", "token_date", "status"),
+        Index("ix_token_priority_order", "department_id", "token_date", "status", "priority_level"),
         Index("ix_token_patient", "patient_id"),
         Index("ix_token_doctor", "doctor_id"),
     )
@@ -79,6 +80,23 @@ class QueueToken(Base):
     called_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     consultation_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Checkpoint 4 Priority, Re-entry, Missed & Cancellation Fields
+    priority_level: Mapped[int] = mapped_column(Integer, default=0, nullable=False)  # 0=NORMAL, 1=EMERGENCY
+    priority_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    priority_assigned_by_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True
+    )
+    priority_assigned_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    queue_entered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    missed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    missed_by_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True
+    )
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancellation_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    reentered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -91,8 +109,18 @@ class QueueToken(Base):
     department = relationship("Department", back_populates="tokens")
     doctor = relationship("Doctor", back_populates="tokens")
     patient = relationship("Patient", back_populates="tokens")
-    events = relationship("QueueEvent", back_populates="token", cascade="all, delete-orphan", order_by="QueueEvent.created_at.asc()")
-    notification_logs = relationship("NotificationLog", back_populates="token", cascade="all, delete-orphan")
+    events = relationship(
+        "QueueEvent",
+        back_populates="token",
+        cascade="all, delete-orphan",
+        order_by="QueueEvent.created_at.asc()",
+    )
+    notification_logs = relationship(
+        "NotificationLog",
+        back_populates="token",
+        cascade="all, delete-orphan",
+        order_by="NotificationLog.created_at.asc()",
+    )
 
 
 class QueueEvent(Base):
@@ -106,8 +134,12 @@ class QueueEvent(Base):
     )
     previous_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     new_status: Mapped[str] = mapped_column(String(30), nullable=False)
-    event_type: Mapped[str] = mapped_column(String(50), nullable=False)  # e.g., TOKEN_CREATED
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False)
     event_description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    staff_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("staff_users.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -126,13 +158,34 @@ class NotificationLog(Base):
     token_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("queue_tokens.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    channel: Mapped[str] = mapped_column(String(30), nullable=False)  # WHATSAPP, SMS
-    message_type: Mapped[str] = mapped_column(String(50), nullable=False)  # TOKEN_CONFIRMATION
-    delivery_status: Mapped[str] = mapped_column(String(30), nullable=False, default="LOGGED")
+    idempotency_key: Mapped[Optional[str]] = mapped_column(
+        String(150), unique=True, nullable=True, index=True
+    )
+    channel: Mapped[str] = mapped_column(String(30), nullable=False)  # WHATSAPP, MOCK_WHATSAPP, SMS
+    provider: Mapped[str] = mapped_column(String(50), default="MOCK_WHATSAPP", nullable=False)
+    message_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    language: Mapped[str] = mapped_column(String(10), default="en", nullable=False)
+    recipient_masked: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    message_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    delivery_status: Mapped[str] = mapped_column(String(30), nullable=False, default="GENERATED")
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_retries: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=True
     )
 
     # Relationships
     token = relationship("QueueToken", back_populates="notification_logs")
+    attempts = relationship(
+        "NotificationAttempt",
+        back_populates="notification_log",
+        cascade="all, delete-orphan",
+        order_by="NotificationAttempt.attempt_number.asc()",
+    )

@@ -362,3 +362,25 @@ git commit -m "feat(cloud): update architecture to Vercel, Render, Supabase with
 # Push to GitHub
 git push -u origin main
 ```
+
+
+---
+
+## Checkpoints 2–6 Capabilities & Extended Documentation
+
+The application now implements the full end-to-end public hospital outpatient platform through **Checkpoint 6**:
+
+- **Multilingual Patient Experience (`en`, `hi`, `mr`)**: Full UI localization, Indian mobile validation (`+91` normalized), duplicate visit detection with nearby confirmation, live polling token tracker (`/track/:token_id`), and legal/contact destinations (`/privacy`, `/terms`, `/contact`).
+- **Core & Resilient Queue Engine**: Priority-aware deterministic FIFO ordering, missed-turn workflow with configurable 5-minute grace period, late arrival re-entry preserving token numbers, staff-assigned emergency priority (`NURSE`/`ADMIN`), doctor delay/break/unavailability controls, and department queue pause/resume.
+- **Role-Based Staff Console (`/staff/login` -> `/staff`)**: PBKDF2-SHA256 password hashing, HS256 Bearer JWT authentication with logout revocation and login rate limiting, strict server-side `RECEPTIONIST` / `NURSE` / `ADMIN` RBAC, audit logging, and operational settings management.
+- **Simulated WhatsApp Notification System (`/whatsapp/:token_id`)**: Pluggable `NotificationProvider` (`MockWhatsAppProvider`), savepoint fault isolation, idempotency keys, localized templates, retry attempt tracking, and manual staff retry UI.
+
+### Detailed Engineering Guides
+- [QA Bug Fix Report](./docs/QA_BUG_FIX_REPORT.md)
+- [Checkpoint 4 Implementation](./docs/CHECKPOINT_4_IMPLEMENTATION.md)
+- [Checkpoint 5 Implementation](./docs/CHECKPOINT_5_IMPLEMENTATION.md)
+- [Checkpoint 6 Implementation](./docs/CHECKPOINT_6_IMPLEMENTATION.md)
+- [API Documentation](./docs/API_DOCUMENTATION.md)
+- [Database Migration Guide](./docs/DATABASE_MIGRATION_GUIDE.md)
+- [Manual Testing Guide](./docs/MANUAL_TESTING_GUIDE.md)
+- [Final Implementation Report](./docs/FINAL_IMPLEMENTATION_REPORT.md)

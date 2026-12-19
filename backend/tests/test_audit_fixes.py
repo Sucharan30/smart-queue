@@ -145,7 +145,7 @@ def test_sqlite_duplicate_detection_blocks_before_issuing_token(client, sample_f
     assert counter.last_sequence_number == 1
 
 
-def test_sqlite_duplicate_explicit_confirmation_issues_token_and_prevents_retry_double(client, sample_facility, db_session):
+def test_sqlite_duplicate_explicit_confirmation_issues_token_and_prevents_retry_double(staff_client, sample_facility, db_session):
     """Explicit confirmation issues 2nd token, while replaying same confirmation ID is blocked to prevent 3rd token."""
     c = sample_facility["clinic"]
     d = sample_facility["department"]
@@ -161,7 +161,7 @@ def test_sqlite_duplicate_explicit_confirmation_issues_token_and_prevents_retry_
         "registration_source": "STAFF",
     }
 
-    r1 = client.post("/api/patients/register", json=base)
+    r1 = staff_client.post("/api/patients/register", json=base)
     assert r1.status_code == 201
     t1_id = r1.json()["token_id"]
 
@@ -171,7 +171,7 @@ def test_sqlite_duplicate_explicit_confirmation_issues_token_and_prevents_retry_
         "confirm_duplicate": True,
         "confirmed_existing_token_id": t1_id,
     }
-    r2 = client.post("/api/patients/register", json=confirmed_payload)
+    r2 = staff_client.post("/api/patients/register", json=confirmed_payload)
     assert r2.status_code == 201
     r2_data = r2.json()
     assert r2_data["token_number"] == "GM-002"
@@ -179,13 +179,13 @@ def test_sqlite_duplicate_explicit_confirmation_issues_token_and_prevents_retry_
     assert r2_data["duplicate_warning"] is True
 
     # Accidental double-submit / retry with stale confirmed_existing_token_id must NOT issue GM-003!
-    r3_retry = client.post("/api/patients/register", json=confirmed_payload)
+    r3_retry = staff_client.post("/api/patients/register", json=confirmed_payload)
     assert r3_retry.status_code == 409
     assert r3_retry.json()["detail"]["code"] == "DUPLICATE_CONFIRMATION_STALE"
     assert db_session.query(QueueToken).count() == 2
 
 
-def test_sqlite_repeat_visit_after_completion_succeeds_without_block(client, sample_facility):
+def test_sqlite_repeat_visit_after_completion_succeeds_without_block(staff_client, sample_facility):
     """Once an earlier token is COMPLETED, returning for a new consultation succeeds without duplicate block."""
     c = sample_facility["clinic"]
     d = sample_facility["department"]
@@ -201,17 +201,17 @@ def test_sqlite_repeat_visit_after_completion_succeeds_without_block(client, sam
         "registration_source": "WEB",
     }
 
-    r1 = client.post("/api/patients/register", json=payload).json()
+    r1 = staff_client.post("/api/patients/register", json=payload).json()
     t1_id = r1["token_id"]
 
     # Complete full journey
-    client.post(f"/api/queues/{d.id}/call-next")
-    client.post(f"/api/tokens/{t1_id}/present")
-    client.post(f"/api/tokens/{t1_id}/start-consultation")
-    client.post(f"/api/tokens/{t1_id}/complete-consultation")
+    staff_client.post(f"/api/queues/{d.id}/call-next")
+    staff_client.post(f"/api/tokens/{t1_id}/present")
+    staff_client.post(f"/api/tokens/{t1_id}/start-consultation")
+    staff_client.post(f"/api/tokens/{t1_id}/complete-consultation")
 
     # Second visit on same day should proceed smoothly
-    r2 = client.post("/api/patients/register", json=payload)
+    r2 = staff_client.post("/api/patients/register", json=payload)
     assert r2.status_code == 201
     assert r2.json()["token_number"] == "GM-002"
     assert r2.json()["duplicate_warning"] is False

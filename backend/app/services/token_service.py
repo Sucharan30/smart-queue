@@ -12,6 +12,7 @@ from app.models.department import Department
 from app.models.doctor import Doctor
 from app.models.patient import Patient
 from app.models.queue import QueueCounter, QueueToken, QueueEvent
+from app.models.staff import StaffUser
 from app.schemas.patient import PatientRegisterRequest
 from app.schemas.token import (
     RegistrationResponse,
@@ -20,6 +21,8 @@ from app.schemas.token import (
     RegistrationListItem,
     RegistrationListResponse,
 )
+from app.services.audit_service import AuditService
+from app.services.notification_service import NotificationService
 from app.utils.phone import mask_phone_number
 from app.utils.timezone import get_clinic_date, now_utc, ensure_utc
 
@@ -133,6 +136,7 @@ class TokenService:
         clinic: Clinic,
         department: Department,
         doctor: Doctor,
+        actor: Optional[StaffUser] = None,
     ) -> RegistrationResponse:
         """
         Executes patient resolution, duplicate check BEFORE sequence increment,
@@ -254,7 +258,9 @@ class TokenService:
             token_number=token_number_str,
             registration_source=request.registration_source,
             status="WAITING",
+            priority_level=0,
             registration_time=now,
+            queue_entered_at=now,
             created_at=now,
             updated_at=now,
         )
@@ -272,13 +278,40 @@ class TokenService:
             new_status="WAITING",
             event_type="TOKEN_CREATED",
             event_description=event_desc,
+            staff_user_id=actor.id if actor else None,
             created_at=now,
-            created_by=request.registration_source,
+            created_by=actor.username if actor else request.registration_source,
         )
         db.add(event)
 
-        # Commit all atomically
+        if actor or has_duplicate_warning:
+            AuditService.record_event(
+                db,
+                action="PATIENT_REGISTERED",
+                entity_type="QUEUE_TOKEN",
+                entity_id=str(token_id),
+                actor=actor,
+                details={
+                    "token_number": token_number_str,
+                    "source": request.registration_source,
+                    "duplicate_confirmed": has_duplicate_warning,
+                },
+            )
+
+        # Commit registration & token creation atomically BEFORE non-blocking notification dispatch
         db.commit()
+
+        # 8. Fault-isolated notification dispatch (failures never roll back registration)
+        NotificationService.dispatch_token_notification(
+            db,
+            token=token,
+            message_type="PATIENT_REGISTERED",
+            idempotency_key=f"{token.id}:PATIENT_REGISTERED",
+        )
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
         return RegistrationResponse(
             token_id=token.id,
@@ -286,6 +319,7 @@ class TokenService:
             sequence_number=token.sequence_number,
             token_date=token.token_date,
             status=token.status,
+            priority_level=token.priority_level,
             registration_source=token.registration_source,
             registration_time=token.registration_time,
             clinic_id=clinic.id,
@@ -306,7 +340,7 @@ class TokenService:
 
     @staticmethod
     def register_patient_and_issue_token(
-        db: Session, request: PatientRegisterRequest
+        db: Session, request: PatientRegisterRequest, actor: Optional[StaffUser] = None
     ) -> RegistrationResponse:
         """
         Registers a walk-in patient and generates an initial queue token within an atomic transaction.
@@ -373,10 +407,10 @@ class TokenService:
 
         bind = db.get_bind()
         if bind.dialect.name == "postgresql":
-            return TokenService._execute_registration_tx(db, request, clinic, department, doctor)
+            return TokenService._execute_registration_tx(db, request, clinic, department, doctor, actor=actor)
         else:
             with _sqlite_registration_lock:
-                return TokenService._execute_registration_tx(db, request, clinic, department, doctor)
+                return TokenService._execute_registration_tx(db, request, clinic, department, doctor, actor=actor)
 
     @staticmethod
     def get_token_by_id(db: Session, token_id: uuid.UUID) -> TokenDetailResponse:
@@ -394,6 +428,7 @@ class TokenService:
             sequence_number=token.sequence_number,
             token_date=token.token_date,
             status=token.status,
+            priority_level=token.priority_level or 0,
             registration_source=token.registration_source,
             registration_time=token.registration_time,
             clinic_name=token.clinic.name,
@@ -406,6 +441,9 @@ class TokenService:
             called_at=token.called_at,
             consultation_started_at=token.consultation_started_at,
             completed_at=token.completed_at,
+            missed_at=token.missed_at,
+            cancelled_at=token.cancelled_at,
+            reentered_at=token.reentered_at,
         )
 
     @staticmethod
@@ -466,6 +504,7 @@ class TokenService:
                 sequence_number=t.sequence_number,
                 token_date=t.token_date,
                 status=t.status,
+                priority_level=t.priority_level or 0,
                 registration_source=t.registration_source,
                 registration_time=t.registration_time,
                 clinic_name=t.clinic.name,

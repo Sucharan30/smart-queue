@@ -1,6 +1,18 @@
+from __future__ import annotations
 import uuid
 from datetime import datetime
-from sqlalchemy import String, Boolean, DateTime, ForeignKey, UniqueConstraint, func, Uuid
+from typing import Optional
+from sqlalchemy import (
+    String,
+    Text,
+    Boolean,
+    Integer,
+    DateTime,
+    ForeignKey,
+    UniqueConstraint,
+    func,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 
@@ -20,6 +32,18 @@ class Department(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     code: Mapped[str] = mapped_column(String(20), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    # Checkpoint 4 Queue Resilience & Pause Fields
+    is_queue_paused: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    pause_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    paused_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    paused_by_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("staff_users.id", name="fk_departments_paused_by", ondelete="SET NULL", use_alter=True),
+        nullable=True,
+    )
+    grace_period_minutes: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

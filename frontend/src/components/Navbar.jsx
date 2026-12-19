@@ -1,17 +1,22 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { 
-  HeartPulse, 
-  UserPlus, 
-  Clock, 
-  Menu, 
-  X, 
-  Stethoscope
+import {
+  HeartPulse,
+  UserPlus,
+  Clock,
+  Menu,
+  X,
+  Stethoscope,
+  Globe2
 } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
+import { useAuth } from '../context/AuthContext';
 
 const Navbar = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  const { language, setLanguage, dict, supportedLanguages } = useI18n();
+  const { isAuthenticated, user } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [activeSection, setActiveSection] = useState('home');
 
@@ -113,10 +118,10 @@ const Navbar = () => {
             </div>
             <div className="min-w-0">
               <span className="text-sm sm:text-xl font-extrabold text-slate-900 tracking-tight block leading-tight truncate group-hover:text-teal-900 transition-colors">
-                The Cost of Waiting
+                {dict.brand.title}
               </span>
               <span className="text-[10px] sm:text-xs text-teal-700 font-semibold tracking-wide block truncate">
-                Smart Queuing for Public Hospitals
+                {dict.brand.subtitle}
               </span>
             </div>
           </Link>
@@ -126,13 +131,13 @@ const Navbar = () => {
             <a
               href="/"
               onClick={(e) => handleNavClick(e, 'home')}
-              className={`relative px-3.5 py-2 text-sm font-semibold transition-all duration-200 group ${
+              className={`relative px-3 py-2 text-sm font-semibold transition-all duration-200 group ${
                 location.pathname === '/' && activeSection === 'home'
                   ? 'text-teal-700 font-bold'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <span>Home</span>
+              <span>{dict.nav.home}</span>
               <span
                 className={`absolute bottom-0 left-3 right-3 h-0.5 bg-teal-600 rounded-full transition-all duration-300 ${
                   location.pathname === '/' && activeSection === 'home'
@@ -145,13 +150,13 @@ const Navbar = () => {
             <a
               href="#how-it-works"
               onClick={(e) => handleNavClick(e, 'how-it-works')}
-              className={`relative px-3.5 py-2 text-sm font-semibold transition-all duration-200 group ${
+              className={`relative px-3 py-2 text-sm font-semibold transition-all duration-200 group ${
                 location.pathname === '/' && activeSection === 'how-it-works'
                   ? 'text-teal-700 font-bold'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <span>How It Works</span>
+              <span>{dict.nav.howItWorks}</span>
               <span
                 className={`absolute bottom-0 left-3 right-3 h-0.5 bg-teal-600 rounded-full transition-all duration-300 ${
                   location.pathname === '/' && activeSection === 'how-it-works'
@@ -164,13 +169,13 @@ const Navbar = () => {
             <a
               href="#impact"
               onClick={(e) => handleNavClick(e, 'impact')}
-              className={`relative px-3.5 py-2 text-sm font-semibold transition-all duration-200 group ${
+              className={`relative px-3 py-2 text-sm font-semibold transition-all duration-200 group ${
                 location.pathname === '/' && activeSection === 'impact'
                   ? 'text-teal-700 font-bold'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <span>Our Impact</span>
+              <span>{dict.nav.impact}</span>
               <span
                 className={`absolute bottom-0 left-3 right-3 h-0.5 bg-teal-600 rounded-full transition-all duration-300 ${
                   location.pathname === '/' && activeSection === 'impact'
@@ -183,13 +188,13 @@ const Navbar = () => {
             <a
               href="#about"
               onClick={(e) => handleNavClick(e, 'about')}
-              className={`relative px-3.5 py-2 text-sm font-semibold transition-all duration-200 group ${
+              className={`relative px-3 py-2 text-sm font-semibold transition-all duration-200 group ${
                 location.pathname === '/' && activeSection === 'about'
                   ? 'text-teal-700 font-bold'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <span>About</span>
+              <span>{dict.nav.about}</span>
               <span
                 className={`absolute bottom-0 left-3 right-3 h-0.5 bg-teal-600 rounded-full transition-all duration-300 ${
                   location.pathname === '/' && activeSection === 'about'
@@ -201,14 +206,14 @@ const Navbar = () => {
 
             <Link
               to="/track"
-              className={`relative px-3.5 py-2 text-sm font-semibold transition-all duration-200 flex items-center space-x-1.5 group ${
+              className={`relative px-3 py-2 text-sm font-semibold transition-all duration-200 flex items-center space-x-1.5 group ${
                 isRouteActive('/track')
                   ? 'text-teal-700 font-bold'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Clock className="h-4 w-4 text-teal-600 transition-transform group-hover:rotate-12 duration-200" />
-              <span>Track Token</span>
+              <span>{dict.nav.trackToken}</span>
               <span
                 className={`absolute bottom-0 left-3 right-3 h-0.5 bg-teal-600 rounded-full transition-all duration-300 ${
                   isRouteActive('/track')
@@ -219,18 +224,34 @@ const Navbar = () => {
             </Link>
           </nav>
 
-          {/* Action CTAs: Register & Staff Portal */}
-          <div className="hidden sm:flex items-center space-x-2.5 shrink-0">
+          {/* Action CTAs: Language, Staff Portal & Register */}
+          <div className="hidden sm:flex items-center space-x-2 shrink-0">
+            <div className="relative flex items-center">
+              <Globe2 className="h-3.5 w-3.5 text-teal-600 absolute left-2.5 pointer-events-none" />
+              <select
+                aria-label={dict.nav.languageLabel}
+                value={language}
+                onChange={(e) => setLanguage(e.target.value)}
+                className="pl-7 pr-2.5 py-2 rounded-xl text-xs font-semibold border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+              >
+                {supportedLanguages.map((lang) => (
+                  <option key={lang.code} value={lang.code}>
+                    {lang.nativeLabel}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <Link
-              to="/staff"
+              to={isAuthenticated ? '/staff' : '/staff/login'}
               className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-all duration-200 flex items-center space-x-1.5 ${
-                isRouteActive('/staff')
+                isRouteActive('/staff') || isRouteActive('/staff/login')
                   ? 'bg-slate-900 text-white border-slate-900'
                   : 'border-slate-300 text-slate-700 hover:bg-slate-50 hover:text-slate-900'
               }`}
             >
               <Stethoscope className="h-4 w-4 text-teal-600" />
-              <span>Hospital Staff</span>
+              <span>{isAuthenticated && user ? `${user.role}` : dict.nav.hospitalStaff}</span>
             </Link>
 
             <Link
@@ -238,17 +259,27 @@ const Navbar = () => {
               className="px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold text-white bg-teal-600 hover:bg-teal-700 shadow-sm shadow-teal-600/20 transition-all duration-200 flex items-center space-x-1.5 whitespace-nowrap"
             >
               <UserPlus className="h-4 w-4" />
-              <span>Register Patient</span>
+              <span>{dict.nav.registerPatient}</span>
             </Link>
           </div>
 
           {/* Mobile Controls (< 1024px) */}
           <div className="flex lg:hidden items-center space-x-1.5 shrink-0">
+            <select
+              aria-label={dict.nav.languageLabel}
+              value={language}
+              onChange={(e) => setLanguage(e.target.value)}
+              className="sm:hidden px-1.5 py-1.5 rounded-lg text-[11px] font-bold border border-slate-300 bg-white text-slate-700 focus:outline-none"
+            >
+              <option value="en">EN</option>
+              <option value="hi">हिं</option>
+              <option value="mr">म</option>
+            </select>
             <Link
               to="/register"
               className="sm:hidden px-2.5 py-1.5 rounded-lg text-xs font-bold text-white bg-teal-600 hover:bg-teal-700 whitespace-nowrap"
             >
-              Register
+              {dict.nav.registerShort}
             </Link>
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
@@ -273,7 +304,7 @@ const Navbar = () => {
                 : 'text-slate-800 hover:bg-slate-50'
             }`}
           >
-            Home
+            {dict.nav.home}
           </a>
           <a
             href="#how-it-works"
@@ -284,7 +315,7 @@ const Navbar = () => {
                 : 'text-slate-800 hover:bg-slate-50'
             }`}
           >
-            How It Works
+            {dict.nav.howItWorks}
           </a>
           <a
             href="#impact"
@@ -295,7 +326,7 @@ const Navbar = () => {
                 : 'text-slate-800 hover:bg-slate-50'
             }`}
           >
-            Our Impact
+            {dict.nav.impact}
           </a>
           <a
             href="#about"
@@ -306,7 +337,7 @@ const Navbar = () => {
                 : 'text-slate-800 hover:bg-slate-50'
             }`}
           >
-            About
+            {dict.nav.about}
           </a>
           <Link
             to="/track"
@@ -318,7 +349,7 @@ const Navbar = () => {
             }`}
           >
             <Clock className="h-4 w-4 text-teal-600" />
-            <span>Track Queue Token</span>
+            <span>{dict.nav.trackQueueToken}</span>
           </Link>
           <div className="pt-2 border-t border-slate-100 flex flex-col gap-2">
             <Link
@@ -327,15 +358,15 @@ const Navbar = () => {
               className="w-full text-center py-3 px-4 rounded-xl font-bold text-sm text-white bg-teal-600 hover:bg-teal-700 shadow-sm flex items-center justify-center space-x-1.5"
             >
               <UserPlus className="h-4 w-4" />
-              <span>Register for a Queue</span>
+              <span>{dict.nav.registerQueue}</span>
             </Link>
             <Link
-              to="/staff"
+              to={isAuthenticated ? '/staff' : '/staff/login'}
               onClick={() => setMobileMenuOpen(false)}
               className="w-full text-center py-2.5 px-4 rounded-xl font-semibold text-sm border border-slate-300 text-slate-700 hover:bg-slate-50 flex items-center justify-center space-x-1.5"
             >
               <Stethoscope className="h-4 w-4 text-teal-600" />
-              <span>Hospital Staff Console</span>
+              <span>{dict.nav.hospitalStaffConsole}</span>
             </Link>
           </div>
         </div>

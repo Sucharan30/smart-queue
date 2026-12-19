@@ -3,7 +3,23 @@ import assert from 'node:assert/strict';
 
 import { validateAndFormatIndianPhone, validatePatientName } from '../src/utils/validation.js';
 import { formatHospitalDateTime, formatHospitalTime, parseUtcTimestamp } from '../src/utils/datetime.js';
-import apiClient, { parseApiError, checkHealth } from '../src/services/api.js';
+import { translations, getTranslation, interpolate } from '../src/i18n/translations.js';
+import {
+  getTrackerPositionCopy,
+  getStaffQueueDisplayState,
+  extractCalledAndReadyLists,
+} from '../src/utils/queueDisplay.js';
+import apiClient, {
+  parseApiError,
+  checkHealth,
+  lookupTokenTracking,
+  trackTokenSummary,
+  staffLogin,
+  getTokenNotifications,
+  assignEmergencyPriority,
+  markPatientMissed,
+  pauseDepartmentQueue,
+} from '../src/services/api.js';
 
 // Note: import api helpers dynamically or replicate env check safely if import.meta.env is undefined in plain node
 // Vite sets import.meta.env, whereas plain node may have import.meta.env === undefined. Let's check validation & datetime first
@@ -145,6 +161,157 @@ test('checkHealth does not falsely report connected unless /api/ready verifies d
     const resOk = await checkHealth();
     assert.equal(resOk.overallStatus, 'connected');
     assert.equal(resOk.databaseConnected, true);
+  } finally {
+    apiClient.defaults.adapter = originalAdapter;
+  }
+});
+
+test('Bug 1: extractCalledAndReadyLists preserves multiple called and ready patients FIFO', () => {
+  const { calledList, readyList } = extractCalledAndReadyLists({
+    called_patients: [
+      { token_id: 't1', token_number: 'GM-001', status: 'CALLED' },
+      { token_id: 't2', token_number: 'GM-002', status: 'CALLED' },
+    ],
+    ready_patients: [
+      { token_id: 't3', token_number: 'GM-003', status: 'READY' },
+      { token_id: 't4', token_number: 'GM-004', status: 'READY' },
+    ],
+  });
+  assert.equal(calledList.length, 2);
+  assert.equal(calledList[0].token_number, 'GM-001');
+  assert.equal(calledList[1].token_number, 'GM-002');
+  assert.equal(readyList.length, 2);
+  assert.equal(readyList[0].token_number, 'GM-003');
+});
+
+test('Bug 5: getTrackerPositionCopy never claims next in queue when patients_ahead > 0 or consultation active', () => {
+  const tr = getTranslation('en').tracker;
+
+  const pos2 = getTrackerPositionCopy(
+    { status: 'WAITING', queue_position: 2, patients_ahead: 1 },
+    { is_consultation_in_progress: false },
+    tr,
+    interpolate
+  );
+  assert.equal(pos2.headline, 'Position 2');
+  assert.match(pos2.subtext, /1 patient ahead/);
+
+  const pos1WithConsult = getTrackerPositionCopy(
+    { status: 'WAITING', queue_position: 1, patients_ahead: 0 },
+    { is_consultation_in_progress: true },
+    tr,
+    interpolate
+  );
+  assert.equal(pos1WithConsult.headline, 'Position 1');
+  assert.match(pos1WithConsult.subtext, /Consultation currently in progress/i);
+
+  const calledCopy = getTrackerPositionCopy(
+    { status: 'CALLED', queue_position: null, patients_ahead: 0 },
+    {},
+    tr,
+    interpolate
+  );
+  assert.match(calledCopy.subtext, /proceed immediately/i);
+});
+
+test('Bug 6 & 7: lookupTokenTracking and trackTokenSummary use single indexed endpoints', async () => {
+  const originalAdapter = apiClient.defaults.adapter;
+  const calledUrls = [];
+  try {
+    apiClient.defaults.adapter = async (config) => {
+      calledUrls.push(config.url);
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: { token: { id: 'tok-55', token_number: 'GM-055' } },
+      };
+    };
+
+    const resLookup = await lookupTokenTracking('GM-055');
+    assert.equal(resLookup.token.token_number, 'GM-055');
+    assert.equal(calledUrls[0], '/api/tokens/lookup');
+
+    const resTrack = await trackTokenSummary('tok-55');
+    assert.equal(resTrack.token.id, 'tok-55');
+    assert.equal(calledUrls[1], '/api/tokens/tok-55/track');
+  } finally {
+    apiClient.defaults.adapter = originalAdapter;
+  }
+});
+
+test('Bug 8: getStaffQueueDisplayState strictly separates loading, error, and empty states', () => {
+  assert.equal(getStaffQueueDisplayState({ loading: true, fetchError: null, queueData: null }), 'loading');
+  assert.equal(
+    getStaffQueueDisplayState({ loading: false, fetchError: { message: 'Down' }, queueData: null }),
+    'error'
+  );
+  assert.equal(
+    getStaffQueueDisplayState({ loading: false, fetchError: null, queueData: { waiting_patients: [] } }),
+    'empty'
+  );
+  assert.equal(
+    getStaffQueueDisplayState({
+      loading: false,
+      fetchError: null,
+      queueData: { waiting_patients: [{ token_id: '1' }] },
+    }),
+    'populated'
+  );
+});
+
+test('Bug 11: Multilingual translations exist cleanly for en, hi, and mr across patient flows', () => {
+  for (const lang of ['en', 'hi', 'mr']) {
+    const dict = translations[lang];
+    assert.ok(dict.nav.registerPatient.length > 0);
+    assert.ok(dict.landing.heroHeadline1.length > 0);
+    assert.ok(dict.registration.submitBtn.length > 0);
+    assert.ok(dict.registration.validation.phoneInvalid.length > 0);
+    assert.ok(dict.tracker.statuses.CALLED.length > 0);
+    assert.ok(dict.pages.privacy.title.length > 0);
+    assert.ok(dict.pages.terms.title.length > 0);
+    assert.ok(dict.pages.contact.title.length > 0);
+  }
+});
+
+test('Checkpoint 4-6: Missed/cancelled position wording and new API endpoints operate cleanly', async () => {
+  for (const lang of ['en', 'hi', 'mr']) {
+    const tr = getTranslation(lang).tracker;
+    const missedCopy = getTrackerPositionCopy({ status: 'MISSED' }, {}, tr, interpolate);
+    assert.ok(missedCopy.headline.length > 0);
+    assert.ok(missedCopy.subtext.length > 0);
+    const cancelledCopy = getTrackerPositionCopy({ status: 'CANCELLED' }, {}, tr, interpolate);
+    assert.ok(cancelledCopy.headline.length > 0);
+  }
+
+  const originalAdapter = apiClient.defaults.adapter;
+  const calls = [];
+  try {
+    apiClient.defaults.adapter = async (config) => {
+      calls.push({ method: config.method.toUpperCase(), url: config.url });
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: { access_token: 'jwt-sample', notifications: [], is_simulation: true },
+      };
+    };
+
+    await staffLogin('nurse', 'Test@1234');
+    await getTokenNotifications('tok-1');
+    await assignEmergencyPriority('tok-1', 'Triage emergency');
+    await markPatientMissed('tok-1', { force_override: true, reason: 'Absent' });
+    await pauseDepartmentQueue('dept-1', 'Cleaning');
+
+    assert.deepEqual(calls, [
+      { method: 'POST', url: '/api/auth/login' },
+      { method: 'GET', url: '/api/tokens/tok-1/notifications' },
+      { method: 'POST', url: '/api/tokens/tok-1/emergency' },
+      { method: 'POST', url: '/api/tokens/tok-1/miss' },
+      { method: 'POST', url: '/api/queues/dept-1/pause' },
+    ]);
   } finally {
     apiClient.defaults.adapter = originalAdapter;
   }

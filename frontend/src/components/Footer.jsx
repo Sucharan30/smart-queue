@@ -1,8 +1,11 @@
 import React from 'react';
+import { useI18n } from '../i18n/I18nContext';
 import { Link } from 'react-router-dom';
 import { HeartPulse, Clock, ShieldCheck, Mail, MapPin, Phone } from 'lucide-react';
 
 const Footer = () => {
+  const { dict, format } = useI18n();
+  const f = dict.footer;
   return (
     <footer className="bg-slate-900 text-slate-300 border-t border-slate-800 mt-auto">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-16">
@@ -99,13 +102,19 @@ const Footer = () => {
 
         {/* Bottom Bar */}
         <div className="border-t border-slate-800 mt-10 pt-6 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 gap-4">
-          <p>© {new Date().getFullYear()} The Cost of Waiting. Dedicated to Public Hospital Patient Dignity.</p>
+          <p>{format(f.copyright, { year: new Date().getFullYear() })}</p>
           <div className="flex items-center space-x-4">
-            <span className="hover:text-slate-400 cursor-pointer">Privacy Policy</span>
+            <Link to="/privacy" className="hover:text-slate-300 transition-colors">
+              {f.privacyPolicy}
+            </Link>
             <span>&bull;</span>
-            <span className="hover:text-slate-400 cursor-pointer">Terms of Service</span>
+            <Link to="/terms" className="hover:text-slate-300 transition-colors">
+              {f.termsOfService}
+            </Link>
             <span>&bull;</span>
-            <span className="hover:text-slate-400 cursor-pointer">Hospital Contact</span>
+            <Link to="/contact" className="hover:text-slate-300 transition-colors">
+              {f.hospitalContact}
+            </Link>
           </div>
         </div>
       </div>

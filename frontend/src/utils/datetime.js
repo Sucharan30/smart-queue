@@ -24,13 +24,24 @@ export function parseUtcTimestamp(timestampInput) {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-export function formatHospitalDateTime(timestampInput, timeZone = DEFAULT_HOSPITAL_TIMEZONE) {
+const LOCALE_BY_LANG = {
+  en: 'en-IN',
+  hi: 'hi-IN',
+  mr: 'mr-IN',
+};
+
+export function formatHospitalDateTime(
+  timestampInput,
+  timeZone = DEFAULT_HOSPITAL_TIMEZONE,
+  language = 'en'
+) {
   const dateObj = parseUtcTimestamp(timestampInput);
   if (!dateObj) return '—';
 
   const tz = timeZone || DEFAULT_HOSPITAL_TIMEZONE;
+  const locale = LOCALE_BY_LANG[language] || 'en-IN';
   try {
-    const formatted = new Intl.DateTimeFormat('en-IN', {
+    const formatted = new Intl.DateTimeFormat(locale, {
       timeZone: tz,
       day: '2-digit',
       month: 'short',
@@ -46,13 +57,18 @@ export function formatHospitalDateTime(timestampInput, timeZone = DEFAULT_HOSPIT
   }
 }
 
-export function formatHospitalTime(timestampInput, timeZone = DEFAULT_HOSPITAL_TIMEZONE) {
+export function formatHospitalTime(
+  timestampInput,
+  timeZone = DEFAULT_HOSPITAL_TIMEZONE,
+  language = 'en'
+) {
   const dateObj = parseUtcTimestamp(timestampInput);
   if (!dateObj) return '—';
 
   const tz = timeZone || DEFAULT_HOSPITAL_TIMEZONE;
+  const locale = LOCALE_BY_LANG[language] || 'en-IN';
   try {
-    const formatted = new Intl.DateTimeFormat('en-IN', {
+    const formatted = new Intl.DateTimeFormat(locale, {
       timeZone: tz,
       hour: '2-digit',
       minute: '2-digit',

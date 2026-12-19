@@ -691,7 +691,7 @@ def test_30_frontend_validation_errors(client):
     assert "doctor_id" in missing_fields
 
 
-def test_31_frontend_backend_integration(client, sample_facility):
+def test_31_frontend_backend_integration(client, staff_client, sample_facility):
     """Test 31: End-to-end integration verifying list of registrations after creation."""
     c = sample_facility["clinic"]
     d = sample_facility["department"]
@@ -712,8 +712,8 @@ def test_31_frontend_backend_integration(client, sample_facility):
             },
         )
 
-    # Query GET /api/registrations with filters
-    reg_list_res = client.get(f"/api/registrations?clinic_id={c.id}&department_id={d.id}")
+    # Query GET /api/registrations with staff auth and filters
+    reg_list_res = staff_client.get(f"/api/registrations?clinic_id={c.id}&department_id={d.id}")
     assert reg_list_res.status_code == 200
     data = reg_list_res.json()
     assert data["total"] == 2
