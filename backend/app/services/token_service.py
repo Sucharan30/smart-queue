@@ -4,7 +4,7 @@ import threading
 from datetime import date
 from typing import List, Optional, Dict, Any
 from sqlalchemy import text, func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from fastapi import HTTPException, status
 
 from app.models.clinic import Clinic
@@ -13,7 +13,7 @@ from app.models.doctor import Doctor
 from app.models.patient import Patient
 from app.models.queue import QueueCounter, QueueToken, QueueEvent
 from app.models.staff import StaffUser
-from app.schemas.patient import PatientRegisterRequest
+from app.schemas.patient import PatientRegisterRequest, WhatsAppConsentResponse
 from app.schemas.token import (
     RegistrationResponse,
     TokenDetailResponse,
@@ -227,12 +227,20 @@ class TokenService:
             if patient.preferred_language != request.preferred_language:
                 patient.preferred_language = request.preferred_language
                 patient.updated_at = now
+            if request.whatsapp_opt_in and not patient.whatsapp_opt_in:
+                patient.whatsapp_opt_in = True
+                patient.whatsapp_consent_updated_at = now
+                patient.whatsapp_opt_in_source = request.registration_source
+                patient.updated_at = now
         else:
             patient = Patient(
                 id=uuid.uuid4(),
                 full_name=normalized_name,
                 phone_number=request.phone_number,
                 preferred_language=request.preferred_language,
+                whatsapp_opt_in=bool(request.whatsapp_opt_in),
+                whatsapp_consent_updated_at=now if request.whatsapp_opt_in else None,
+                whatsapp_opt_in_source=request.registration_source if request.whatsapp_opt_in else None,
                 created_at=now,
                 updated_at=now,
             )
@@ -334,6 +342,8 @@ class TokenService:
             patient_name=patient.full_name,
             patient_phone_masked=mask_phone_number(patient.phone_number),
             preferred_language=patient.preferred_language,
+            whatsapp_opt_in=bool(patient.whatsapp_opt_in),
+            whatsapp_consent_updated_at=patient.whatsapp_consent_updated_at,
             duplicate_warning=has_duplicate_warning,
             message="Patient registered successfully and queue token issued.",
         )
@@ -413,15 +423,8 @@ class TokenService:
                 return TokenService._execute_registration_tx(db, request, clinic, department, doctor, actor=actor)
 
     @staticmethod
-    def get_token_by_id(db: Session, token_id: uuid.UUID) -> TokenDetailResponse:
-        """Retrieve sanitized basic token details without exposing raw sensitive patient data."""
-        token = db.query(QueueToken).filter(QueueToken.id == token_id).first()
-        if not token:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Token with ID '{token_id}' not found.",
-            )
-
+    def _serialize_token_detail(token: QueueToken) -> TokenDetailResponse:
+        patient = token.patient
         return TokenDetailResponse(
             id=token.id,
             token_number=token.token_number,
@@ -436,14 +439,94 @@ class TokenService:
             department_name=token.department.name,
             department_code=token.department.code,
             doctor_name=token.doctor.name,
-            patient_name=token.patient.full_name,
-            patient_phone_masked=mask_phone_number(token.patient.phone_number),
+            patient_name=patient.full_name,
+            patient_phone_masked=mask_phone_number(patient.phone_number),
+            whatsapp_opt_in=bool(getattr(patient, "whatsapp_opt_in", False)),
+            whatsapp_consent_updated_at=getattr(patient, "whatsapp_consent_updated_at", None),
             called_at=token.called_at,
             consultation_started_at=token.consultation_started_at,
             completed_at=token.completed_at,
             missed_at=token.missed_at,
             cancelled_at=token.cancelled_at,
             reentered_at=token.reentered_at,
+        )
+
+    @staticmethod
+    def get_token_by_id(db: Session, token_id: uuid.UUID) -> TokenDetailResponse:
+        """Retrieve sanitized basic token details with eager loads (zero N+1)."""
+        token = (
+            db.query(QueueToken)
+            .options(
+                joinedload(QueueToken.clinic),
+                joinedload(QueueToken.department),
+                joinedload(QueueToken.doctor),
+                joinedload(QueueToken.patient),
+            )
+            .filter(QueueToken.id == token_id)
+            .first()
+        )
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Requested queue token was not found.",
+            )
+        return TokenService._serialize_token_detail(token)
+
+    @staticmethod
+    def update_whatsapp_consent(
+        db: Session,
+        *,
+        token_id: uuid.UUID,
+        whatsapp_opt_in: bool,
+        actor: Optional[StaffUser] = None,
+    ) -> WhatsAppConsentResponse:
+        """Allows patient or staff to opt in or opt out of future WhatsApp updates cleanly."""
+        token = (
+            db.query(QueueToken)
+            .options(joinedload(QueueToken.patient))
+            .filter(QueueToken.id == token_id)
+            .first()
+        )
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Requested queue token was not found.",
+            )
+
+        patient = token.patient
+        now = now_utc()
+        patient.whatsapp_opt_in = bool(whatsapp_opt_in)
+        patient.whatsapp_consent_updated_at = now
+        patient.whatsapp_opt_in_source = "OPT_IN" if whatsapp_opt_in else "OPT_OUT"
+        patient.updated_at = now
+
+        AuditService.record_event(
+            db,
+            action="WHATSAPP_CONSENT_UPDATED",
+            entity_type="PATIENT",
+            entity_id=str(patient.id),
+            actor=actor,
+            details={
+                "token_id": str(token.id),
+                "token_number": token.token_number,
+                "whatsapp_opt_in": patient.whatsapp_opt_in,
+                "source": patient.whatsapp_opt_in_source,
+            },
+        )
+        db.commit()
+        db.refresh(patient)
+
+        msg = (
+            "WhatsApp notification preference saved (Opted In)."
+            if patient.whatsapp_opt_in
+            else "You have opted out of WhatsApp notifications cleanly. Your queue position is unchanged."
+        )
+        return WhatsAppConsentResponse(
+            token_id=token.id,
+            token_number=token.token_number,
+            whatsapp_opt_in=patient.whatsapp_opt_in,
+            whatsapp_consent_updated_at=patient.whatsapp_consent_updated_at,
+            message=msg,
         )
 
     @staticmethod
@@ -473,8 +556,13 @@ class TokenService:
         page: int = 1,
         page_size: int = 20,
     ) -> RegistrationListResponse:
-        """List registrations with pagination and optional clinic/department/date filters."""
-        query = db.query(QueueToken)
+        """List registrations with pagination, eager loading, and optional filters."""
+        query = db.query(QueueToken).options(
+            joinedload(QueueToken.clinic),
+            joinedload(QueueToken.department),
+            joinedload(QueueToken.doctor),
+            joinedload(QueueToken.patient),
+        )
 
         if clinic_id:
             query = query.filter(QueueToken.clinic_id == clinic_id)

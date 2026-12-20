@@ -439,7 +439,7 @@ def test_18_call_next_in_consultation_excluded(staff_client, sample_facility, db
 def test_19_call_next_concurrency_protection(staff_client, sample_facility):
     """Test 19: Sequential calls smoothly decrement waiting count without collision."""
     dept_id = str(sample_facility["department"].id)
-    tokens = [_register_test_patient(staff_client, sample_facility, f"P{i}", f"980000000{i}") for i in range(1, 4)]
+    tokens = [_register_test_patient(staff_client, sample_facility, f"Patient {i}", f"980000000{i}") for i in range(1, 4)]
 
     called_ids = []
     for _ in range(3):
@@ -667,8 +667,8 @@ def test_31_waiting_time_accounts_for_in_progress_consultation(staff_client, sam
 
 def test_32_waiting_time_updates_as_queue_progresses(staff_client, sample_facility):
     """Test 32: As consultations complete, waiting time for remaining patients reduces."""
-    t1 = _register_test_patient(staff_client, sample_facility, "P1", "9800000001")
-    t2 = _register_test_patient(staff_client, sample_facility, "P2", "9800000002")
+    t1 = _register_test_patient(staff_client, sample_facility, "Patient One", "9800000001")
+    t2 = _register_test_patient(staff_client, sample_facility, "Patient Two", "9800000002")
     dept_id = str(sample_facility["department"].id)
 
     # Initial wait for t2: 1 patient ahead (10 mins)
@@ -708,9 +708,9 @@ def test_34_department_queue_summary_api(staff_client, sample_facility):
     dept_id = str(sample_facility["department"].id)
 
     # Register 3 patients
-    t1 = _register_test_patient(staff_client, sample_facility, "P1", "9800000001")
-    t2 = _register_test_patient(staff_client, sample_facility, "P2", "9800000002")
-    _register_test_patient(staff_client, sample_facility, "P3", "9800000003")
+    t1 = _register_test_patient(staff_client, sample_facility, "Patient One", "9800000001")
+    t2 = _register_test_patient(staff_client, sample_facility, "Patient Two", "9800000002")
+    _register_test_patient(staff_client, sample_facility, "Patient Three", "9800000003")
 
     # Complete t1
     staff_client.post(f"/api/queues/{dept_id}/call-next")

@@ -1,7 +1,9 @@
 from __future__ import annotations
+import asyncio
+from contextlib import asynccontextmanager
 import os
 import logging
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -9,8 +11,13 @@ from sqlalchemy.exc import OperationalError, InterfaceError, TimeoutError as SQL
 import psycopg
 
 from app.config import settings
-from app.database import DatabaseUnavailableError
+from app.database import DatabaseUnavailableError, SessionLocal
 from app.routes import api_router
+from app.services.notification_service import (
+    NotificationService,
+    clear_outbox_wakeup,
+    register_outbox_wakeup,
+)
 
 # Configure logging
 logging.basicConfig(
@@ -19,12 +26,72 @@ logging.basicConfig(
 )
 logger = logging.getLogger("smart_queue")
 
+
+def _run_outbox_tick() -> None:
+    db = SessionLocal()
+    try:
+        NotificationService.process_outbox_batch(db=db, limit=25)
+    finally:
+        db.close()
+
+
+async def _outbox_worker_loop(
+    app_instance: FastAPI,
+    stop_event: asyncio.Event,
+    wakeup_event: asyncio.Event,
+) -> None:
+    while not stop_event.is_set():
+        poll_seconds = max(1.0, float(settings.NOTIFICATION_OUTBOX_POLL_SECONDS))
+        try:
+            await asyncio.wait_for(wakeup_event.wait(), timeout=poll_seconds)
+        except asyncio.TimeoutError:
+            pass
+        wakeup_event.clear()
+
+        if stop_event.is_set():
+            break
+        if (
+            not settings.NOTIFICATION_WORKER_ENABLED
+            or app_instance.dependency_overrides
+            or not settings.get_database_url()
+        ):
+            continue
+
+        try:
+            await asyncio.to_thread(_run_outbox_tick)
+        except DatabaseUnavailableError:
+            logger.debug("Outbox worker skipped tick: database unavailable.")
+        except Exception as exc:
+            logger.warning("Outbox worker tick failed safely: %s", type(exc).__name__)
+
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    stop_event = asyncio.Event()
+    wakeup_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    register_outbox_wakeup(wakeup_event, loop)
+    worker_task = asyncio.create_task(_outbox_worker_loop(app_instance, stop_event, wakeup_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        wakeup_event.set()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+        clear_outbox_wakeup()
+
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.API_VERSION,
     description="Backend API for Smart Queuing System in Public Hospitals (Cloud Architecture: Render + Supabase)",
     docs_url="/docs",
-    redoc_url="/redoc"
+    redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 
@@ -114,6 +181,29 @@ async def handle_validation_error(request: Request, exc: RequestValidationError)
     )
 
 
+@app.exception_handler(Exception)
+async def handle_unexpected_exception(request: Request, exc: Exception):
+    """
+    N12: Catch-all exception handler keeping tracebacks and SQL errors inside secure server logs
+    while returning calm, generic error feedback to API callers.
+    """
+    if isinstance(exc, HTTPException):
+        raise exc
+    logger.exception(
+        "Unhandled server exception on %s %s (%s)",
+        request.method,
+        request.url.path,
+        type(exc).__name__,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "error_code": "INTERNAL_SERVER_ERROR",
+            "detail": "An unexpected hospital service error occurred. Please try again or contact reception.",
+        },
+    )
+
+
 # Configure CORS with explicitly defined origins
 origins = settings.get_cors_origins()
 logger.info(f"CORS origins configured: {origins}")
@@ -133,15 +223,13 @@ app.include_router(api_router)
 @app.get("/", tags=["Root"])
 def root():
     """
-    Root endpoint confirming service availability and guiding developers to API docs and probes.
+    Root endpoint confirming service availability without exposing internal environment config.
     """
     return {
         "project": settings.PROJECT_NAME,
-        "environment": settings.current_env,
         "status": "operational",
-        "docs": "/docs",
         "liveness_endpoint": "/api/health",
-        "readiness_endpoint": "/api/ready"
+        "readiness_endpoint": "/api/ready",
     }
 
 

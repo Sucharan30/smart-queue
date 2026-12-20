@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.dependencies.auth import require_staff_roles
 from app.models.staff import AuditLog, StaffUser
+from app.schemas.health import AdminSystemDiagnosticsResponse
 from app.schemas.operations import (
     AuditLogItem,
     AuditLogListResponse,
@@ -16,11 +17,24 @@ from app.schemas.operations import (
     StaffUserProfile,
 )
 from app.services.audit_service import AuditService
+from app.services.health_service import HealthService
 from app.utils.security import ADMIN_ONLY_ROLES, hash_password
 from app.utils.timezone import now_utc
 
 
 router = APIRouter(prefix="/api/admin", tags=["Hospital Administration"])
+
+
+@router.get(
+    "/system-status",
+    response_model=AdminSystemDiagnosticsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Administrator System Diagnostics (ADMIN Only)",
+)
+def get_admin_system_status(
+    _: StaffUser = Depends(require_staff_roles(*ADMIN_ONLY_ROLES)),
+) -> AdminSystemDiagnosticsResponse:
+    return HealthService.get_admin_diagnostics()
 
 
 @router.get(

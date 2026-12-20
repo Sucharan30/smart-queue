@@ -1,6 +1,7 @@
 from __future__ import annotations
+import json
 import os
-from typing import List, Optional
+from typing import Dict, List, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -37,11 +38,28 @@ class Settings(BaseSettings):
     DEFAULT_GRACE_PERIOD_MINUTES: int = 5
     APPROACHING_THRESHOLD_POSITIONS: int = 2
 
-    # Notification & Mock WhatsApp Simulation Configuration (Checkpoint 4 & 6)
-    NOTIFICATION_PROVIDER: str = "MOCK_WHATSAPP"
+    # Notification, Mock & Real Meta WhatsApp Cloud API Configuration
+    NOTIFICATION_PROVIDER: str = "MOCK_WHATSAPP"  # MOCK_WHATSAPP | META_WHATSAPP
     MOCK_WHATSAPP_FAILURE_RATE: float = 0.0
     MAX_NOTIFICATION_RETRIES: int = 3
     NOTIFICATION_RETRY_BASE_SECONDS: int = 30
+    NOTIFICATION_WORKER_ENABLED: bool = True
+    NOTIFICATION_OUTBOX_POLL_SECONDS: float = 5.0
+    NOTIFICATION_SYNC_IN_REQUEST: bool = False  # If False in META_WHATSAPP, enqueues QUEUED for background worker
+
+    # Meta WhatsApp Business Cloud API Settings (Latest verified Graph API version: v27.0)
+    META_WA_API_VERSION: str = "v27.0"
+    META_WA_ACCESS_TOKEN: str = ""
+    META_WA_PHONE_NUMBER_ID: str = ""
+    META_WA_BUSINESS_ACCOUNT_ID: str = ""
+    META_WA_APP_SECRET: str = ""
+    META_WA_VERIFY_TOKEN: str = ""
+    META_WA_USE_TEMPLATES: bool = True
+    META_WA_TEST_TEMPLATE_OVERRIDE: str = ""
+    META_WA_TEST_TEMPLATE_LANGUAGE: str = "en_US"
+    META_WA_TEMPLATE_MAP_JSON: str = ""
+    META_WA_TEMPLATE_LANG_MAP_JSON: str = ""
+    META_WA_TIMEOUT_SECONDS: float = 8.0
 
     # Authentication & RBAC Configuration (Checkpoint 5)
     JWT_SECRET_KEY: str = DEFAULT_INSECURE_JWT_KEY
@@ -127,6 +145,48 @@ class Settings(BaseSettings):
             return base_url
 
         return ""
+
+    @property
+    def active_notification_provider(self) -> str:
+        raw = (self.NOTIFICATION_PROVIDER or "MOCK_WHATSAPP").strip().upper()
+        if raw in ("META", "META_WHATSAPP", "WHATSAPP_CLOUD"):
+            return "META_WHATSAPP"
+        return "MOCK_WHATSAPP"
+
+    def get_meta_template_map(self) -> Dict[str, str]:
+        defaults = {
+            "PATIENT_REGISTERED": "cow_patient_registered",
+            "TURN_APPROACHING": "cow_turn_approaching",
+            "TOKEN_CALLED": "cow_token_called",
+            "PATIENT_MARKED_MISSED": "cow_patient_missed",
+            "TOKEN_CANCELLED": "cow_token_cancelled",
+            "DOCTOR_DELAYED": "cow_doctor_delayed",
+            "DOCTOR_UNAVAILABLE": "cow_doctor_unavailable",
+            "QUEUE_PAUSED": "cow_queue_paused",
+            "QUEUE_RESUMED": "cow_queue_resumed",
+            "CONSULTATION_COMPLETED": "cow_consultation_completed",
+        }
+        raw = (self.META_WA_TEMPLATE_MAP_JSON or "").strip()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    defaults.update({str(k): str(v) for k, v in parsed.items() if v})
+            except Exception:
+                pass
+        return defaults
+
+    def get_meta_language_map(self) -> Dict[str, str]:
+        defaults = {"en": "en", "hi": "hi", "mr": "mr"}
+        raw = (self.META_WA_TEMPLATE_LANG_MAP_JSON or "").strip()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    defaults.update({str(k): str(v) for k, v in parsed.items() if v})
+            except Exception:
+                pass
+        return defaults
 
 
 settings = Settings()

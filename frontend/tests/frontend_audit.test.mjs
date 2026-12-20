@@ -8,7 +8,16 @@ import {
   getTrackerPositionCopy,
   getStaffQueueDisplayState,
   extractCalledAndReadyLists,
+  formatWaitEstimateCopy,
+  isNotificationRetryEligible,
+  getLatestNotificationTimestamp,
 } from '../src/utils/queueDisplay.js';
+import { isDemoSimulatorEnabled } from '../src/utils/appMode.js';
+import {
+  THEME_STORAGE_KEY,
+  getStoredThemeMode,
+  resolveEffectiveTheme,
+} from '../src/utils/theme.js';
 import apiClient, {
   parseApiError,
   checkHealth,
@@ -16,9 +25,14 @@ import apiClient, {
   trackTokenSummary,
   staffLogin,
   getTokenNotifications,
+  getStaffNotifications,
+  processNotificationOutbox,
   assignEmergencyPriority,
   markPatientMissed,
   pauseDepartmentQueue,
+  retryFailedNotification,
+  updateWhatsAppConsent,
+  getAdminSystemStatus,
 } from '../src/services/api.js';
 
 // Note: import api helpers dynamically or replicate env check safely if import.meta.env is undefined in plain node
@@ -312,6 +326,202 @@ test('Checkpoint 4-6: Missed/cancelled position wording and new API endpoints op
       { method: 'POST', url: '/api/tokens/tok-1/miss' },
       { method: 'POST', url: '/api/queues/dept-1/pause' },
     ]);
+  } finally {
+    apiClient.defaults.adapter = originalAdapter;
+  }
+});
+
+test('N4: Patient name validation rejects numeric/symbol junk and accepts Indic & initial names', () => {
+  for (const bad of ['123456', '0000', '@@@@', '----', '!@#$', '123abc', 'a1', 'Dr.. Kumar', 'A']) {
+    const res = validatePatientName(bad);
+    assert.equal(res.isValid, false, `Expected '${bad}' to be rejected`);
+    assert.ok(res.errorCode.length > 0);
+  }
+  for (const good of [
+    'Dr. A. P. J. Abdul Kalam',
+    'सीता शर्मा',
+    'सुनीता पाटील',
+    'R. K. Narayan',
+    "Mary-Jane O'Connor",
+    'Patient 1',
+  ]) {
+    const res = validatePatientName(good);
+    assert.equal(res.isValid, true, `Expected '${good}' to be accepted, got '${res.error}'`);
+  }
+});
+
+test('N5 & Theme: Complete en/hi/mr coverage across staff, footer, whatsapp, errors and theme resolution', () => {
+  for (const lang of ['en', 'hi', 'mr']) {
+    const d = translations[lang];
+    assert.ok(d.theme?.light && d.theme?.dark && d.theme?.system);
+    assert.ok(d.errors?.backendUnavailable && d.errors?.databaseUnavailable);
+    assert.ok(d.footer?.patientServicesTitle && d.footer?.advisoryBody);
+    assert.ok(d.registration?.whatsappOptInTitle && d.registration?.validation?.nameStartLetter);
+    assert.ok(d.whatsapp?.simulationBanner && d.whatsapp?.messageTypes?.TOKEN_CALLED);
+    assert.ok(d.staffLogin?.title && d.staffLogin?.signInBtn);
+    assert.ok(d.staffDashboard?.actions?.callNext && d.staffDashboard?.dialogs?.lateReentryTitle);
+    assert.ok(d.notFound?.title && d.protected?.verifying && d.systemStatus?.title);
+  }
+
+  assert.equal(resolveEffectiveTheme('light', true), 'light');
+  assert.equal(resolveEffectiveTheme('dark', false), 'dark');
+  assert.equal(resolveEffectiveTheme('system', true), 'dark');
+  assert.equal(resolveEffectiveTheme('system', false), 'light');
+  assert.equal(
+    getStoredThemeMode({ getItem: (k) => (k === THEME_STORAGE_KEY ? 'dark' : null) }),
+    'dark'
+  );
+  assert.equal(getStoredThemeMode({ getItem: () => 'invalid' }), 'system');
+});
+
+test('N6, N8, N12, N13 & Phase 5: Retry default preserves outage, estimate pauses cleanly, SQL errors masked, consent & admin status wired', async () => {
+  const tr = getTranslation('en').tracker;
+  const pausedEst = formatWaitEstimateCopy(
+    {
+      estimate_available: false,
+      availability_note: 'Doctor is currently unavailable.',
+      doctor_availability_status: 'UNAVAILABLE',
+    },
+    'WAITING',
+    tr,
+    interpolate
+  );
+  assert.equal(pausedEst.unavailable, true);
+  assert.equal(pausedEst.headline, 'Unavailable');
+  assert.match(pausedEst.note, /unavailable/i);
+
+  const leaky500 = parseApiError({
+    response: { status: 500, data: { detail: 'psycopg traceback: SELECT * FROM patients password=xyz' } },
+  });
+  assert.doesNotMatch(leaky500.message, /psycopg|SELECT|password|traceback/i);
+
+  const originalAdapter = apiClient.defaults.adapter;
+  const requests = [];
+  try {
+    apiClient.defaults.adapter = async (config) => {
+      requests.push({
+        method: config.method.toUpperCase(),
+        url: config.url,
+        data: config.data ? JSON.parse(config.data) : null,
+      });
+      return { status: 200, statusText: 'OK', headers: {}, config, data: { ok: true } };
+    };
+
+    await retryFailedNotification('notif-1');
+    await updateWhatsAppConsent('tok-99', true);
+    await getAdminSystemStatus();
+
+    assert.deepEqual(requests[0], {
+      method: 'POST',
+      url: '/api/staff/notifications/notif-1/retry',
+      data: { clear_simulation_failure: false },
+    });
+    assert.deepEqual(requests[1], {
+      method: 'POST',
+      url: '/api/tokens/tok-99/whatsapp-consent',
+      data: { whatsapp_opt_in: true },
+    });
+    assert.deepEqual(requests[2], {
+      method: 'GET',
+      url: '/api/admin/system-status',
+      data: null,
+    });
+  } finally {
+    apiClient.defaults.adapter = originalAdapter;
+  }
+});
+
+test('Meta WhatsApp UI gating, eligible-retry checks, timestamps, and staff notification monitor API', async () => {
+  // Production mode disables simulator by default unless explicitly opted in
+  assert.equal(isDemoSimulatorEnabled({ DEV: false, PROD: true }), false);
+  assert.equal(isDemoSimulatorEnabled({ DEV: true }), true);
+  assert.equal(isDemoSimulatorEnabled({ DEV: true, VITE_ENABLE_DEMO_SIMULATOR: 'false' }), false);
+  assert.equal(isDemoSimulatorEnabled({ DEV: false, VITE_ENABLE_DEMO_SIMULATOR: 'true' }), true);
+
+  // Eligible retries apply strictly to FAILED alerts without wamid, with consent, and within retry limit
+  assert.equal(
+    isNotificationRetryEligible({
+      delivery_status: 'FAILED',
+      external_message_id: null,
+      provider: 'META_WHATSAPP',
+      consent_captured: true,
+      retry_count: 1,
+      max_retries: 3,
+    }),
+    true
+  );
+  assert.equal(
+    isNotificationRetryEligible({
+      delivery_status: 'FAILED',
+      external_message_id: 'wamid.accepted.already',
+      provider: 'META_WHATSAPP',
+      consent_captured: true,
+      retry_count: 0,
+      max_retries: 3,
+    }),
+    false
+  );
+  assert.equal(
+    isNotificationRetryEligible({
+      delivery_status: 'FAILED',
+      external_message_id: null,
+      provider: 'META_WHATSAPP',
+      consent_captured: false,
+      retry_count: 0,
+      max_retries: 3,
+    }),
+    false
+  );
+  assert.equal(
+    isNotificationRetryEligible({
+      delivery_status: 'DELIVERED',
+      external_message_id: 'wamid.ok',
+      provider: 'META_WHATSAPP',
+      consent_captured: true,
+      retry_count: 0,
+      max_retries: 3,
+    }),
+    false
+  );
+
+  // Latest timestamp prioritizes read_at > delivered_at > sent_at > created_at
+  assert.equal(
+    getLatestNotificationTimestamp({
+      created_at: '2026-12-20T01:00:00Z',
+      sent_at: '2026-12-20T01:01:00Z',
+      delivered_at: '2026-12-20T01:02:00Z',
+      read_at: '2026-12-20T01:03:00Z',
+    }),
+    '2026-12-20T01:03:00Z'
+  );
+
+  for (const lang of ['en', 'hi', 'mr']) {
+    const d = getTranslation(lang);
+    assert.ok(d.whatsapp?.liveBanner);
+    assert.ok(d.whatsapp?.deliveryStatuses?.READ);
+    assert.ok(d.whatsapp?.deliveryStatuses?.SKIPPED_NO_CONSENT);
+    assert.ok(d.staffDashboard?.notifications?.processOutboxBtn);
+  }
+
+  const originalAdapter = apiClient.defaults.adapter;
+  const requests = [];
+  try {
+    apiClient.defaults.adapter = async (config) => {
+      requests.push({ method: config.method.toUpperCase(), url: config.url, params: config.params });
+      return { status: 200, statusText: 'OK', headers: {}, config, data: [] };
+    };
+    await getStaffNotifications({ status_filter: 'DELIVERED', limit: 20 });
+    await processNotificationOutbox(10);
+    assert.deepEqual(requests[0], {
+      method: 'GET',
+      url: '/api/staff/notifications',
+      params: { status_filter: 'DELIVERED', limit: 20 },
+    });
+    assert.deepEqual(requests[1], {
+      method: 'POST',
+      url: '/api/staff/notifications/process-outbox',
+      params: { limit: 10 },
+    });
   } finally {
     apiClient.defaults.adapter = originalAdapter;
   }

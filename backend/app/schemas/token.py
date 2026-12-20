@@ -45,6 +45,8 @@ class RegistrationResponse(BaseModel):
     patient_name: str
     patient_phone_masked: str
     preferred_language: str
+    whatsapp_opt_in: bool = False
+    whatsapp_consent_updated_at: OptionalUTCDatetime = None
 
     duplicate_warning: bool = False
     message: str = "Patient registered successfully and queue token issued."
@@ -71,6 +73,8 @@ class TokenDetailResponse(BaseModel):
     # Masked for patient privacy
     patient_name: str
     patient_phone_masked: str
+    whatsapp_opt_in: bool = False
+    whatsapp_consent_updated_at: OptionalUTCDatetime = None
 
     called_at: OptionalUTCDatetime = None
     consultation_started_at: OptionalUTCDatetime = None

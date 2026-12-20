@@ -97,14 +97,58 @@ export function parseApiError(error, fallbackMessage = 'An unexpected error occu
     };
   }
 
-  // 5. Generic API Errors (400, 404, 409 conflict, etc.)
+  // 5. Auth / Permission / Rate limit errors (clean non-technical wording)
+  if (status === 401) {
+    return {
+      category: 'UNAUTHORIZED',
+      status: 401,
+      message:
+        typeof detail === 'string' && detail.trim()
+          ? detail.trim()
+          : 'Authentication required. Please sign in again.',
+      fieldErrors: {},
+      existingToken: null,
+    };
+  }
+
+  if (status === 403) {
+    return {
+      category: 'FORBIDDEN',
+      status: 403,
+      message: 'You do not have permission to perform this hospital action.',
+      fieldErrors: {},
+      existingToken: null,
+    };
+  }
+
+  if (status === 429) {
+    return {
+      category: 'RATE_LIMITED',
+      status: 429,
+      message: 'Too many requests in a short time. Please wait a minute and try again.',
+      fieldErrors: {},
+      existingToken: null,
+    };
+  }
+
+  // 6. Generic API Errors (400, 404, 409 conflict, 500+, etc.) — N12: mask SQL/technical leakage
+  const leaksTechnicalInternals = (text) =>
+    /traceback|sqlalchemy|psycopg|sqlite3|select\s+.+from|insert\s+into|password=|database_url|exception:/i.test(
+      String(text || '')
+    );
+
   let message = fallbackMessage;
-  if (typeof detail === 'string' && detail.trim()) {
+  if (status >= 500) {
+    message = 'The hospital service is temporarily experiencing an issue. Please try again or contact the registration desk.';
+  } else if (typeof detail === 'string' && detail.trim() && !leaksTechnicalInternals(detail)) {
     message = detail.trim();
-  } else if (detail && typeof detail === 'object' && typeof detail.message === 'string') {
+  } else if (
+    detail &&
+    typeof detail === 'object' &&
+    typeof detail.message === 'string' &&
+    !leaksTechnicalInternals(detail.message)
+  ) {
     message = detail.message;
-  } else if (status >= 500) {
-    message = 'The hospital server encountered an unexpected error. Please try again shortly.';
   }
 
   return {
@@ -414,15 +458,39 @@ export const getTokenNotifications = async (tokenId) => {
   return response.data;
 };
 
+export const updateWhatsAppConsent = async (tokenId, whatsappOptIn) => {
+  const response = await apiClient.post(`/api/tokens/${tokenId}/whatsapp-consent`, {
+    whatsapp_opt_in: Boolean(whatsappOptIn),
+  });
+  return response.data;
+};
+
+export const getStaffNotifications = async (params = {}) => {
+  const response = await apiClient.get('/api/staff/notifications', { params });
+  return response.data;
+};
+
 export const getFailedNotifications = async (limit = 50) => {
   const response = await apiClient.get('/api/staff/notifications/failed', { params: { limit } });
   return response.data;
 };
 
-export const retryFailedNotification = async (notificationId, clearSimulationFailure = true) => {
+export const retryFailedNotification = async (notificationId, clearSimulationFailure = false) => {
   const response = await apiClient.post(`/api/staff/notifications/${notificationId}/retry`, {
     clear_simulation_failure: clearSimulationFailure,
   });
+  return response.data;
+};
+
+export const processNotificationOutbox = async (limit = 25) => {
+  const response = await apiClient.post('/api/staff/notifications/process-outbox', null, {
+    params: { limit },
+  });
+  return response.data;
+};
+
+export const getAdminSystemStatus = async () => {
+  const response = await apiClient.get('/api/admin/system-status');
   return response.data;
 };
 

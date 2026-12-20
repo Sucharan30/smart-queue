@@ -15,6 +15,7 @@ from app.schemas.operations import (
     ReenterTokenRequest,
     RemovePriorityRequest,
 )
+from app.schemas.patient import WhatsAppConsentResponse, WhatsAppConsentUpdateRequest
 from app.schemas.queue import (
     QueuePositionResponse,
     TokenActionResponse,
@@ -111,6 +112,24 @@ def get_waiting_time(
     token_id: uuid.UUID, db: Session = Depends(get_db)
 ) -> WaitingTimeResponse:
     return QueueEngineService.estimate_waiting_time(db=db, token_id=token_id)
+
+
+@router.post(
+    "/{token_id}/whatsapp-consent",
+    response_model=WhatsAppConsentResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Update Patient WhatsApp Notification Opt-In / Opt-Out",
+)
+def update_whatsapp_consent(
+    token_id: uuid.UUID,
+    payload: WhatsAppConsentUpdateRequest,
+    db: Session = Depends(get_db),
+) -> WhatsAppConsentResponse:
+    return TokenService.update_whatsapp_consent(
+        db=db,
+        token_id=token_id,
+        whatsapp_opt_in=payload.whatsapp_opt_in,
+    )
 
 
 @router.post(

@@ -116,7 +116,7 @@ def test_cp6_3_e2e_alembic_migration_chain_isolated(tmp_path):
         check=False,
     )
     assert res_cur.returncode == 0
-    assert "a94f2b8c1d05" in res_cur.stdout
+    assert "c8e4d1f29a04" in res_cur.stdout
 
     res_down = subprocess.run(
         [alembic_exe, "downgrade", "-1"],

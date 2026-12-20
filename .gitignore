@@ -51,6 +51,9 @@ pnpm-debug.log*
 
 # Database & Test files
 *.db
+*.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 

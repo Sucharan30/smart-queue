@@ -42,11 +42,17 @@ class WaitingTimeResponse(BaseModel):
     priority_level: int = 0
     queue_position: Optional[int] = None
     patients_ahead: int
-    estimated_waiting_minutes: int = Field(
-        description="Estimated waiting time in minutes (never negative). 0 if called, ready, or in consultation."
+    estimated_waiting_minutes: Optional[int] = Field(
+        default=None,
+        description="Estimated waiting time in minutes (never negative). None when doctor is unavailable/on break or queue is paused.",
     )
+    estimate_available: bool = Field(
+        default=True,
+        description="False when estimate is paused/unavailable because doctor is unavailable or queue is paused.",
+    )
+    availability_note: Optional[str] = None
     calculation_basis: str = Field(
-        description="'HISTORICAL_AVERAGE' if calculated from completed visits, or 'DEFAULT_DURATION' if using fallback setting."
+        description="'HISTORICAL_AVERAGE', 'DEFAULT_DURATION', or 'UNAVAILABLE_PAUSED'."
     )
     consultation_duration_assumed_mins: int
     doctor_name: str
@@ -107,6 +113,9 @@ class QueuePatientItem(BaseModel):
     queue_entered_at: OptionalUTCDatetime = None
     called_at: OptionalUTCDatetime = None
     grace_expires_at: OptionalUTCDatetime = None
+    is_grace_expired: bool = False
+    grace_remaining_seconds: Optional[int] = None
+    grace_overdue_seconds: int = 0
     missed_at: OptionalUTCDatetime = None
     cancelled_at: OptionalUTCDatetime = None
     cancellation_reason: Optional[str] = None
@@ -129,6 +138,8 @@ class DepartmentQueueResponse(BaseModel):
     pause_reason: Optional[str] = None
     paused_at: OptionalUTCDatetime = None
     grace_period_minutes: int = 5
+    grace_expired_count: int = 0
+    is_any_doctor_available: bool = True
     doctors: List[DoctorResponse] = Field(default_factory=list)
     total_registered: int
     waiting_count: int

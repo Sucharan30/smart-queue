@@ -22,4 +22,18 @@ services:
         sync: false # Set in Render Dashboard with Vercel frontend URL
       - key: FRONTEND_URL
         sync: false # Set in Render Dashboard with Vercel frontend URL
+      - key: NOTIFICATION_PROVIDER
+        value: META_WHATSAPP
+      - key: META_WA_API_VERSION
+        value: v27.0
+      - key: META_WA_ACCESS_TOKEN
+        sync: false # Set in Render Dashboard
+      - key: META_WA_PHONE_NUMBER_ID
+        sync: false # Set in Render Dashboard
+      - key: META_WA_BUSINESS_ACCOUNT_ID
+        sync: false # Set in Render Dashboard
+      - key: META_WA_APP_SECRET
+        sync: false # Set in Render Dashboard
+      - key: META_WA_VERIFY_TOKEN
+        sync: false # Set in Render Dashboard
 

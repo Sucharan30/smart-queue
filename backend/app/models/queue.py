@@ -3,6 +3,7 @@ import uuid
 from datetime import datetime, date
 from typing import Optional
 from sqlalchemy import (
+    Boolean,
     String,
     Text,
     Integer,
@@ -50,6 +51,7 @@ class QueueToken(Base):
         UniqueConstraint("clinic_id", "department_id", "token_date", "token_number", name="uq_token_dept_date_number"),
         Index("ix_token_queue_lookup", "clinic_id", "department_id", "token_date", "status"),
         Index("ix_token_priority_order", "department_id", "token_date", "status", "priority_level"),
+        Index("ix_token_doctor_status_completed", "doctor_id", "status", "completed_at"),
         Index("ix_token_patient", "patient_id"),
         Index("ix_token_doctor", "doctor_id"),
     )
@@ -151,6 +153,10 @@ class QueueEvent(Base):
 
 class NotificationLog(Base):
     __tablename__ = "notification_logs"
+    __table_args__ = (
+        Index("ix_notification_status_created", "delivery_status", "created_at"),
+        Index("ix_notification_outbox_due", "delivery_status", "next_retry_at", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -161,6 +167,10 @@ class NotificationLog(Base):
     idempotency_key: Mapped[Optional[str]] = mapped_column(
         String(150), unique=True, nullable=True, index=True
     )
+    external_message_id: Mapped[Optional[str]] = mapped_column(
+        String(160), unique=True, nullable=True, index=True
+    )
+    template_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     channel: Mapped[str] = mapped_column(String(30), nullable=False)  # WHATSAPP, MOCK_WHATSAPP, SMS
     provider: Mapped[str] = mapped_column(String(50), default="MOCK_WHATSAPP", nullable=False)
     message_type: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -168,12 +178,16 @@ class NotificationLog(Base):
     recipient_masked: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     message_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     delivery_status: Mapped[str] = mapped_column(String(30), nullable=False, default="GENERATED")
+    consent_captured: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    provider_error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_retries: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    failed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

@@ -415,25 +415,35 @@ def test_cp4_15_notification_failure_isolated_and_retry_bounded(
     assert len(failed_list) == 1
     notif_id = failed_list[0]["id"]
     assert failed_list[0]["delivery_status"] == "FAILED"
-    assert failed_list[0]["retry_count"] == 1
+    assert failed_list[0]["retry_count"] == 0
+    assert failed_list[0]["token_number"] == t1["token_number"]
+    assert failed_list[0]["patient_name"] == "Resilient Reg"
 
-    # Retry while failure flag stays False -> keep failing once if override_clear=False
+    # Retry while outage flag remains True -> must remain FAILED (N6 fix)
     fail_again = staff_client.post(
         f"/api/staff/notifications/{notif_id}/retry",
         json={"clear_simulation_failure": False},
     )
     assert fail_again.status_code == 200
     assert fail_again.json()["delivery_status"] == "FAILED"
-    assert fail_again.json()["retry_count"] == 2
+    assert fail_again.json()["retry_count"] == 1
 
-    # Retry cleanly with gateway recovered
+    # Recover gateway simulation flag first, then retry cleanly
+    admin_client.patch(
+        "/api/settings/operational",
+        json={
+            "clinic_id": str(sample_facility["clinic"].id),
+            "department_id": dept_id,
+            "simulate_whatsapp_failure": False,
+        },
+    )
     ok_retry = staff_client.post(
         f"/api/staff/notifications/{notif_id}/retry",
-        json={"clear_simulation_failure": True},
+        json={},
     )
     assert ok_retry.status_code == 200
     assert ok_retry.json()["delivery_status"] == "SIMULATED"
-    assert ok_retry.json()["retry_count"] == 3
+    assert ok_retry.json()["retry_count"] == 2
     assert len(ok_retry.json()["attempts"]) == 3
 
 
@@ -441,8 +451,8 @@ def test_cp4_16_turn_approaching_notification_fires_on_queue_advance(
     staff_client, sample_facility
 ):
     dept_id = str(sample_facility["department"].id)
-    _reg(staff_client, sample_facility, "P1", "9810000123")
-    t2 = _reg(staff_client, sample_facility, "P2", "9810000124")
+    _reg(staff_client, sample_facility, "Patient One", "9810000123")
+    t2 = _reg(staff_client, sample_facility, "Patient Two", "9810000124")
 
     staff_client.post(f"/api/queues/{dept_id}/call-next")
 

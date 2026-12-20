@@ -35,17 +35,23 @@ def get_engine() -> Optional[Engine]:
 
     try:
         # Concise connect & pool timeouts prevent long hangs when Supabase is unreachable
-        _engine = create_engine(
-            db_url,
-            pool_size=10,
-            max_overflow=5,
-            pool_timeout=10,
-            pool_recycle=1800,
-            pool_pre_ping=True,
-            connect_args={"connect_timeout": 5}
-        )
+        if db_url.startswith("sqlite"):
+            _engine = create_engine(
+                db_url,
+                connect_args={"check_same_thread": False},
+            )
+        else:
+            _engine = create_engine(
+                db_url,
+                pool_size=10,
+                max_overflow=5,
+                pool_timeout=10,
+                pool_recycle=1800,
+                pool_pre_ping=True,
+                connect_args={"connect_timeout": 5},
+            )
         _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
-        logger.info("SQLAlchemy engine initialized successfully with Psycopg 3.")
+        logger.info("SQLAlchemy engine initialized successfully.")
         return _engine
     except Exception as exc:
         logger.error(f"Failed to create SQLAlchemy engine: {exc}")
@@ -90,15 +96,15 @@ def get_db() -> Generator[Session, None, None]:
 
 def check_database_connection() -> Dict[str, Any]:
     """
-    Performs a safe, non-destructive connection check against Supabase PostgreSQL.
+    Performs a safe, non-destructive connection check against the configured database.
     Executes SELECT 1; with low timeout to prevent hanging health checks.
-    Sanitizes all responses to prevent credential leaks.
+    Sanitizes all public responses so credentials, env variable names, or vendor internals never leak.
     """
     engine = get_engine()
     if engine is None:
         return {
             "connected": False,
-            "message": "DATABASE_URL is not configured. Please supply Supabase connection string."
+            "message": "Hospital queue data service is not currently connected."
         }
 
     try:
@@ -107,12 +113,11 @@ def check_database_connection() -> Dict[str, Any]:
             result.scalar()
             return {
                 "connected": True,
-                "message": "Supabase PostgreSQL connection active and responsive."
+                "message": "Hospital queue service is operational."
             }
     except Exception as exc:
-        # Never expose database password, connection string, or internal stack trace to clients
-        logger.warning(f"Supabase database health check failed ({type(exc).__name__}).")
+        logger.warning(f"Database health check failed ({type(exc).__name__}).")
         return {
             "connected": False,
-            "message": "Database service is unreachable or credentials are unverified."
+            "message": "Hospital queue data service is temporarily unavailable."
         }

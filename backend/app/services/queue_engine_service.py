@@ -5,7 +5,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from fastapi import HTTPException, status
 
 from app.config import settings
@@ -51,21 +51,15 @@ ACTIVE_IN_QUEUE_STATUSES = ("WAITING", "APPROACHING", "CALLED", "READY", "IN_CON
 class QueueEngineService:
     """
     Core Queue Management & Resilience Engine (Checkpoints 3 & 4):
-    - Priority + deterministic FIFO queue ordering & position calculation
-    - Concurrency-safe atomic Call-Next, Mark Present, Start & Complete Consultation
-    - Missed turns (configurable grace period + audited early override), Late Re-entry, Cancellation
-    - Emergency priority assignment & doctor availability / department queue pause management
-    - Transparent rule-based waiting-time estimation
+    - Priority + deterministic FIFO ordering & batched N+1-free query pipeline
+    - Blocks Call Next & Start Consultation when doctor is UNAVAILABLE or ON_BREAK (N1)
+    - Live grace expiry countdown & duplicate missed-turn guard (N7)
+    - Doctor-aware & pause-aware waiting estimation (N8)
+    - Standardized immutable audit trail metadata (N14)
     """
 
     @staticmethod
     def _priority_fifo_key(token: QueueToken) -> Tuple[int, datetime, int]:
-        """
-        Deterministic priority-aware FIFO ordering key:
-        1. Higher priority_level first (EMERGENCY=1 ahead of NORMAL=0)
-        2. Earlier queue_entered_at (falls back to registration_time; late re-entries sort cleanly to current time)
-        3. Lower sequence_number tie-breaker
-        """
         priority = int(getattr(token, "priority_level", 0) or 0)
         entered = ensure_utc(token.queue_entered_at or token.registration_time) or now_utc()
         return (-priority, entered, int(token.sequence_number))
@@ -81,6 +75,7 @@ class QueueEngineService:
         db: Session,
         clinic_id: Optional[uuid.UUID] = None,
         department_id: Optional[uuid.UUID] = None,
+        department_obj: Optional[Department] = None,
     ) -> Dict[str, object]:
         row = None
         if clinic_id and department_id:
@@ -92,33 +87,49 @@ class QueueEngineService:
                 )
                 .first()
             )
-        if row is None and department_id:
-            dept = db.query(Department).filter(Department.id == department_id).first()
-            if dept:
-                row = (
-                    db.query(OperationalSetting)
-                    .filter(
-                        OperationalSetting.clinic_id == dept.clinic_id,
-                        OperationalSetting.department_id == dept.id,
-                    )
-                    .first()
-                )
         if row is None:
             row = db.query(OperationalSetting).order_by(OperationalSetting.created_at.asc()).first()
 
         dept_grace = None
-        if department_id:
+        if department_obj is not None and department_obj.grace_period_minutes:
+            dept_grace = int(department_obj.grace_period_minutes)
+        elif department_id:
             dept_obj = db.query(Department).filter(Department.id == department_id).first()
             if dept_obj and dept_obj.grace_period_minutes:
                 dept_grace = int(dept_obj.grace_period_minutes)
 
         return {
             "row": row,
-            "grace_period_minutes": int(row.grace_period_minutes) if row else (dept_grace or settings.DEFAULT_GRACE_PERIOD_MINUTES),
-            "approaching_threshold": int(row.approaching_threshold) if row else settings.APPROACHING_THRESHOLD_POSITIONS,
-            "default_consultation_minutes": int(row.default_consultation_minutes) if row else settings.DEFAULT_CONSULTATION_MINUTES,
+            "grace_period_minutes": int(row.grace_period_minutes)
+            if row
+            else (dept_grace or settings.DEFAULT_GRACE_PERIOD_MINUTES),
+            "approaching_threshold": int(row.approaching_threshold)
+            if row
+            else settings.APPROACHING_THRESHOLD_POSITIONS,
+            "default_consultation_minutes": int(row.default_consultation_minutes)
+            if row
+            else settings.DEFAULT_CONSULTATION_MINUTES,
             "simulate_whatsapp_failure": bool(row.simulate_whatsapp_failure) if row else False,
         }
+
+    @staticmethod
+    def _get_active_department_tokens(
+        db: Session,
+        clinic_id: uuid.UUID,
+        department_id: uuid.UUID,
+        token_date: date,
+    ) -> List[QueueToken]:
+        """Single query loading all active tokens for a clinic/dept/date cleanly."""
+        return (
+            db.query(QueueToken)
+            .filter(
+                QueueToken.clinic_id == clinic_id,
+                QueueToken.department_id == department_id,
+                QueueToken.token_date == token_date,
+                QueueToken.status.in_(ACTIVE_IN_QUEUE_STATUSES),
+            )
+            .all()
+        )
 
     @staticmethod
     def _get_waiting_tokens_ordered(
@@ -129,6 +140,12 @@ class QueueEngineService:
     ) -> List[QueueToken]:
         tokens = (
             db.query(QueueToken)
+            .options(
+                joinedload(QueueToken.patient),
+                joinedload(QueueToken.clinic),
+                joinedload(QueueToken.department),
+                joinedload(QueueToken.doctor),
+            )
             .filter(
                 QueueToken.clinic_id == clinic_id,
                 QueueToken.department_id == department_id,
@@ -163,8 +180,8 @@ class QueueEngineService:
     def _get_average_consult_duration_minutes(
         db: Session, doctor_id: uuid.UUID, default_minutes_override: Optional[int] = None
     ) -> Tuple[int, str]:
-        completed_tokens = (
-            db.query(QueueToken)
+        completed_rows = (
+            db.query(QueueToken.consultation_started_at, QueueToken.completed_at)
             .filter(
                 QueueToken.doctor_id == doctor_id,
                 QueueToken.status == "COMPLETED",
@@ -177,9 +194,9 @@ class QueueEngineService:
         )
 
         durations: List[float] = []
-        for t in completed_tokens:
-            started = ensure_utc(t.consultation_started_at)
-            completed = ensure_utc(t.completed_at)
+        for started_raw, completed_raw in completed_rows:
+            started = ensure_utc(started_raw)
+            completed = ensure_utc(completed_raw)
             if started and completed and completed > started:
                 mins = (completed - started).total_seconds() / 60.0
                 if 1.0 <= mins <= 180.0:
@@ -254,7 +271,9 @@ class QueueEngineService:
             doctor_id=token.doctor_id,
             doctor_name=token.doctor.name if token.doctor else "Assigned Doctor",
             patient_name=token.patient.full_name if token.patient else "Patient",
-            patient_phone_masked=mask_phone_number(token.patient.phone_number if token.patient else ""),
+            patient_phone_masked=mask_phone_number(
+                token.patient.phone_number if token.patient else ""
+            ),
             message=message,
         )
 
@@ -266,11 +285,27 @@ class QueueEngineService:
         patients_ahead: int,
         estimated_wait: Optional[int],
         grace_minutes: int,
+        now_ts: Optional[datetime] = None,
     ) -> QueuePatientItem:
+        ref_now = now_ts or now_utc()
         called_utc = ensure_utc(token.called_at) if token.called_at else None
         grace_expires = (
             called_utc + timedelta(minutes=grace_minutes) if called_utc is not None else None
         )
+
+        is_grace_expired = False
+        grace_remaining_seconds: Optional[int] = None
+        grace_overdue_seconds = 0
+
+        if token.status == "CALLED" and grace_expires is not None:
+            diff = int((grace_expires - ref_now).total_seconds())
+            if diff <= 0:
+                is_grace_expired = True
+                grace_remaining_seconds = 0
+                grace_overdue_seconds = abs(diff)
+            else:
+                grace_remaining_seconds = diff
+
         return QueuePatientItem(
             token_id=token.id,
             token_number=token.token_number,
@@ -285,32 +320,52 @@ class QueueEngineService:
             queue_entered_at=token.queue_entered_at,
             called_at=token.called_at,
             grace_expires_at=grace_expires,
+            is_grace_expired=is_grace_expired,
+            grace_remaining_seconds=grace_remaining_seconds,
+            grace_overdue_seconds=grace_overdue_seconds,
             missed_at=token.missed_at,
             cancelled_at=token.cancelled_at,
             cancellation_reason=token.cancellation_reason,
             reentered_at=token.reentered_at,
             patient_name=token.patient.full_name if token.patient else "Patient",
-            patient_phone_masked=mask_phone_number(token.patient.phone_number if token.patient else ""),
+            patient_phone_masked=mask_phone_number(
+                token.patient.phone_number if token.patient else ""
+            ),
             estimated_waiting_minutes=estimated_wait,
         )
 
     @staticmethod
     def _get_token_or_404(db: Session, token_id: uuid.UUID) -> QueueToken:
-        token = db.query(QueueToken).filter(QueueToken.id == token_id).first()
+        token = (
+            db.query(QueueToken)
+            .options(
+                joinedload(QueueToken.clinic),
+                joinedload(QueueToken.department),
+                joinedload(QueueToken.doctor),
+                joinedload(QueueToken.patient),
+            )
+            .filter(QueueToken.id == token_id)
+            .first()
+        )
         if not token:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Token with ID '{token_id}' not found.",
+                detail="Requested queue token was not found.",
             )
         return token
 
     @staticmethod
     def _get_department_or_404(db: Session, department_id: uuid.UUID) -> Department:
-        dept = db.query(Department).filter(Department.id == department_id).first()
+        dept = (
+            db.query(Department)
+            .options(joinedload(Department.clinic), joinedload(Department.doctors))
+            .filter(Department.id == department_id)
+            .first()
+        )
         if not dept:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Department with ID '{department_id}' not found.",
+                detail="Requested hospital department was not found.",
             )
         return dept
 
@@ -340,189 +395,205 @@ class QueueEngineService:
                 )
 
     # -----------------------------------------------------------------------
-    # Queue Position & Waiting Time Calculation
+    # Batched Queue Position & Waiting Time Calculation (N2 + N8)
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def _build_position_response(db: Session, token: QueueToken) -> QueuePositionResponse:
+    def _compute_position_from_snapshot(
+        token: QueueToken,
+        active_tokens: List[QueueToken],
+    ) -> Tuple[QueuePositionResponse, Optional[QueueToken]]:
         clinic_tz = token.clinic.timezone if token.clinic else "Asia/Kolkata"
         today_clinic_date = get_clinic_date(clinic_tz)
 
-        active_consult = QueueEngineService._has_active_consultation(
-            db, token.clinic_id, token.department_id, token.doctor_id, token.token_date
-        )
+        in_consult_tokens = [
+            t for t in active_tokens if t.status == "IN_CONSULTATION" and t.doctor_id == token.doctor_id
+        ]
+        active_consult = in_consult_tokens[0] if in_consult_tokens else None
         is_consult_active = active_consult is not None
 
         if token.status == "IN_CONSULTATION":
-            return QueuePositionResponse(
-                token_id=token.id,
-                token_number=token.token_number,
-                sequence_number=token.sequence_number,
-                status=token.status,
-                priority_level=int(getattr(token, "priority_level", 0) or 0),
-                queue_position=None,
-                position_display="In consultation",
-                patients_ahead=0,
-                department_name=token.department.name,
-                department_code=token.department.code,
-                doctor_name=token.doctor.name,
-                is_in_consultation=True,
-                is_consultation_in_progress=True,
+            return (
+                QueuePositionResponse(
+                    token_id=token.id,
+                    token_number=token.token_number,
+                    sequence_number=token.sequence_number,
+                    status=token.status,
+                    priority_level=int(getattr(token, "priority_level", 0) or 0),
+                    queue_position=None,
+                    position_display="In consultation",
+                    patients_ahead=0,
+                    department_name=token.department.name,
+                    department_code=token.department.code,
+                    doctor_name=token.doctor.name,
+                    is_in_consultation=True,
+                    is_consultation_in_progress=True,
+                ),
+                active_consult,
             )
 
         if token.status in ("COMPLETED", "CANCELLED", "MISSED") or token.token_date < today_clinic_date:
             label = "Missed" if token.status == "MISSED" else "Not in queue"
-            return QueuePositionResponse(
-                token_id=token.id,
-                token_number=token.token_number,
-                sequence_number=token.sequence_number,
-                status=token.status,
-                priority_level=int(getattr(token, "priority_level", 0) or 0),
-                queue_position=None,
-                position_display=label,
-                patients_ahead=0,
-                department_name=token.department.name,
-                department_code=token.department.code,
-                doctor_name=token.doctor.name,
-                is_in_consultation=False,
-                is_consultation_in_progress=is_consult_active,
+            return (
+                QueuePositionResponse(
+                    token_id=token.id,
+                    token_number=token.token_number,
+                    sequence_number=token.sequence_number,
+                    status=token.status,
+                    priority_level=int(getattr(token, "priority_level", 0) or 0),
+                    queue_position=None,
+                    position_display=label,
+                    patients_ahead=0,
+                    department_name=token.department.name,
+                    department_code=token.department.code,
+                    doctor_name=token.doctor.name,
+                    is_in_consultation=False,
+                    is_consultation_in_progress=is_consult_active,
+                ),
+                active_consult,
             )
 
         ready_tokens = sorted(
-            db.query(QueueToken)
-            .filter(
-                QueueToken.clinic_id == token.clinic_id,
-                QueueToken.department_id == token.department_id,
-                QueueToken.token_date == token.token_date,
-                QueueToken.status == "READY",
-            )
-            .all(),
+            [t for t in active_tokens if t.status == "READY"],
             key=QueueEngineService._sort_key_called_or_ready,
         )
         called_tokens = sorted(
-            db.query(QueueToken)
-            .filter(
-                QueueToken.clinic_id == token.clinic_id,
-                QueueToken.department_id == token.department_id,
-                QueueToken.token_date == token.token_date,
-                QueueToken.status == "CALLED",
-            )
-            .all(),
+            [t for t in active_tokens if t.status == "CALLED"],
             key=QueueEngineService._sort_key_called_or_ready,
         )
 
         if token.status == "READY":
-            idx_ready = next(
-                (i for i, t in enumerate(ready_tokens) if t.id == token.id), 0
-            )
-            return QueuePositionResponse(
-                token_id=token.id,
-                token_number=token.token_number,
-                sequence_number=token.sequence_number,
-                status=token.status,
-                priority_level=int(getattr(token, "priority_level", 0) or 0),
-                queue_position=None,
-                position_display="Ready",
-                patients_ahead=idx_ready,
-                department_name=token.department.name,
-                department_code=token.department.code,
-                doctor_name=token.doctor.name,
-                is_in_consultation=False,
-                is_consultation_in_progress=is_consult_active,
+            idx_ready = next((i for i, t in enumerate(ready_tokens) if t.id == token.id), 0)
+            return (
+                QueuePositionResponse(
+                    token_id=token.id,
+                    token_number=token.token_number,
+                    sequence_number=token.sequence_number,
+                    status=token.status,
+                    priority_level=int(getattr(token, "priority_level", 0) or 0),
+                    queue_position=None,
+                    position_display="Ready",
+                    patients_ahead=idx_ready,
+                    department_name=token.department.name,
+                    department_code=token.department.code,
+                    doctor_name=token.doctor.name,
+                    is_in_consultation=False,
+                    is_consultation_in_progress=is_consult_active,
+                ),
+                active_consult,
             )
 
         if token.status == "CALLED":
-            idx_called = next(
-                (i for i, t in enumerate(called_tokens) if t.id == token.id), 0
-            )
+            idx_called = next((i for i, t in enumerate(called_tokens) if t.id == token.id), 0)
             ahead_of_called = len(ready_tokens) + idx_called
-            return QueuePositionResponse(
-                token_id=token.id,
-                token_number=token.token_number,
-                sequence_number=token.sequence_number,
-                status=token.status,
-                priority_level=int(getattr(token, "priority_level", 0) or 0),
-                queue_position=None,
-                position_display="Called",
-                patients_ahead=ahead_of_called,
-                department_name=token.department.name,
-                department_code=token.department.code,
-                doctor_name=token.doctor.name,
-                is_in_consultation=False,
-                is_consultation_in_progress=is_consult_active,
+            return (
+                QueuePositionResponse(
+                    token_id=token.id,
+                    token_number=token.token_number,
+                    sequence_number=token.sequence_number,
+                    status=token.status,
+                    priority_level=int(getattr(token, "priority_level", 0) or 0),
+                    queue_position=None,
+                    position_display="Called",
+                    patients_ahead=ahead_of_called,
+                    department_name=token.department.name,
+                    department_code=token.department.code,
+                    doctor_name=token.doctor.name,
+                    is_in_consultation=False,
+                    is_consultation_in_progress=is_consult_active,
+                ),
+                active_consult,
             )
 
-        waiting_list = QueueEngineService._get_waiting_tokens_ordered(
-            db, token.clinic_id, token.department_id, token.token_date
+        waiting_list = sorted(
+            [t for t in active_tokens if t.status == "WAITING"],
+            key=QueueEngineService._priority_fifo_key,
         )
-
-        waiting_index = None
-        for idx, item in enumerate(waiting_list):
-            if item.id == token.id:
-                waiting_index = idx
-                break
+        waiting_index = next((i for i, item in enumerate(waiting_list) if item.id == token.id), None)
 
         if waiting_index is None:
-            return QueuePositionResponse(
-                token_id=token.id,
-                token_number=token.token_number,
-                sequence_number=token.sequence_number,
-                status=token.status,
-                priority_level=int(getattr(token, "priority_level", 0) or 0),
-                queue_position=None,
-                position_display="Not in queue",
-                patients_ahead=0,
-                department_name=token.department.name,
-                department_code=token.department.code,
-                doctor_name=token.doctor.name,
-                is_in_consultation=False,
-                is_consultation_in_progress=is_consult_active,
+            return (
+                QueuePositionResponse(
+                    token_id=token.id,
+                    token_number=token.token_number,
+                    sequence_number=token.sequence_number,
+                    status=token.status,
+                    priority_level=int(getattr(token, "priority_level", 0) or 0),
+                    queue_position=None,
+                    position_display="Not in queue",
+                    patients_ahead=0,
+                    department_name=token.department.name,
+                    department_code=token.department.code,
+                    doctor_name=token.doctor.name,
+                    is_in_consultation=False,
+                    is_consultation_in_progress=is_consult_active,
+                ),
+                active_consult,
             )
 
         ahead = len(ready_tokens) + len(called_tokens) + waiting_index
         position = ahead + 1
-        return QueuePositionResponse(
-            token_id=token.id,
-            token_number=token.token_number,
-            sequence_number=token.sequence_number,
-            status=token.status,
-            priority_level=int(getattr(token, "priority_level", 0) or 0),
-            queue_position=position,
-            position_display=str(position),
-            patients_ahead=ahead,
-            department_name=token.department.name,
-            department_code=token.department.code,
-            doctor_name=token.doctor.name,
-            is_in_consultation=False,
-            is_consultation_in_progress=is_consult_active,
+        return (
+            QueuePositionResponse(
+                token_id=token.id,
+                token_number=token.token_number,
+                sequence_number=token.sequence_number,
+                status=token.status,
+                priority_level=int(getattr(token, "priority_level", 0) or 0),
+                queue_position=position,
+                position_display=str(position),
+                patients_ahead=ahead,
+                department_name=token.department.name,
+                department_code=token.department.code,
+                doctor_name=token.doctor.name,
+                is_in_consultation=False,
+                is_consultation_in_progress=is_consult_active,
+            ),
+            active_consult,
         )
 
     @staticmethod
     def get_token_position(db: Session, token_id: uuid.UUID) -> QueuePositionResponse:
         token = QueueEngineService._get_token_or_404(db, token_id)
-        return QueueEngineService._build_position_response(db, token)
+        active_tokens = QueueEngineService._get_active_department_tokens(
+            db, token.clinic_id, token.department_id, token.token_date
+        )
+        pos_info, _ = QueueEngineService._compute_position_from_snapshot(token, active_tokens)
+        return pos_info
 
     @staticmethod
     def _build_waiting_time_response(
-        db: Session, token: QueueToken, pos_info: Optional[QueuePositionResponse] = None
+        db: Session,
+        token: QueueToken,
+        *,
+        pos_info: Optional[QueuePositionResponse] = None,
+        active_consult: Optional[QueueToken] = None,
+        eff_settings: Optional[Dict[str, object]] = None,
     ) -> WaitingTimeResponse:
         if pos_info is None:
-            pos_info = QueueEngineService._build_position_response(db, token)
+            active_tokens = QueueEngineService._get_active_department_tokens(
+                db, token.clinic_id, token.department_id, token.token_date
+            )
+            pos_info, active_consult = QueueEngineService._compute_position_from_snapshot(
+                token, active_tokens
+            )
 
-        eff_settings = QueueEngineService._get_effective_settings(
-            db, token.clinic_id, token.department_id
-        )
+        if eff_settings is None:
+            eff_settings = QueueEngineService._get_effective_settings(
+                db, token.clinic_id, token.department_id, department_obj=token.department
+            )
+
         avg_mins, basis = QueueEngineService._get_average_consult_duration_minutes(
-            db, token.doctor_id, default_minutes_override=int(eff_settings["default_consultation_minutes"])
-        )
-
-        active_consult = QueueEngineService._has_active_consultation(
-            db, token.clinic_id, token.department_id, token.doctor_id, token.token_date
+            db,
+            token.doctor_id,
+            default_minutes_override=int(eff_settings["default_consultation_minutes"]),
         )
         is_consulting = active_consult is not None
 
         doctor = token.doctor
+        dept = token.department
         doc_status = getattr(doctor, "availability_status", "AVAILABLE") if doctor else "AVAILABLE"
+        is_paused = bool(getattr(dept, "is_queue_paused", False)) if dept else False
         delay_buffer = (
             int(doctor.estimated_delay_minutes or 0)
             if doctor and doc_status == "DELAYED" and doctor.estimated_delay_minutes
@@ -537,9 +608,9 @@ class QueueEngineService:
                     "Token cancelled."
                     if token.status == "CANCELLED"
                     else (
-                        "Turn marked missed. Contact reception for re-entry."
+                        "Turn marked missed. Please contact reception for late re-entry."
                         if token.status == "MISSED"
-                        else "Your turn is active or immediate. Please proceed cleanly with staff guidance."
+                        else "Your turn is active or immediate. Please proceed calmly to the desk."
                     )
                 )
             )
@@ -551,13 +622,46 @@ class QueueEngineService:
                 queue_position=pos_info.queue_position,
                 patients_ahead=pos_info.patients_ahead,
                 estimated_waiting_minutes=0,
+                estimate_available=True,
+                availability_note=None,
                 calculation_basis=basis,
                 consultation_duration_assumed_mins=avg_mins,
-                doctor_name=token.doctor.name,
+                doctor_name=doctor.name,
                 doctor_availability_status=doc_status,
                 doctor_delay_minutes_added=0,
                 is_consultation_in_progress=is_consulting,
                 message=msg,
+            )
+
+        # N8: When doctor is UNAVAILABLE / ON_BREAK or queue is paused, do NOT display misleading numeric ETA
+        if is_paused or doc_status in BLOCKED_FOR_NEW_CONSULT_STATUSES:
+            note = (
+                f"Queue is paused{f' ({dept.pause_reason})' if dept and dept.pause_reason else ''}. "
+                "Estimated waiting time will resume when clinical queue restarts."
+                if is_paused
+                else (
+                    f"{doctor.name} is temporarily {doc_status.lower().replace('_', ' ')}"
+                    f"{f' ({doctor.availability_reason})' if doctor and doctor.availability_reason else ''}. "
+                    "Estimated waiting time is paused until the doctor returns."
+                )
+            )
+            return WaitingTimeResponse(
+                token_id=token.id,
+                token_number=token.token_number,
+                status=token.status,
+                priority_level=int(getattr(token, "priority_level", 0) or 0),
+                queue_position=pos_info.queue_position,
+                patients_ahead=pos_info.patients_ahead,
+                estimated_waiting_minutes=None,
+                estimate_available=False,
+                availability_note=note,
+                calculation_basis="UNAVAILABLE_PAUSED",
+                consultation_duration_assumed_mins=avg_mins,
+                doctor_name=doctor.name,
+                doctor_availability_status=doc_status,
+                doctor_delay_minutes_added=0,
+                is_consultation_in_progress=is_consulting,
+                message=note,
             )
 
         ahead = pos_info.patients_ahead
@@ -575,6 +679,11 @@ class QueueEngineService:
             est += delay_buffer
 
         est = max(0, int(est))
+        delay_note = (
+            f"Includes ~{delay_buffer} min announced doctor delay."
+            if delay_buffer > 0
+            else None
+        )
         if ahead == 0 and not is_consulting and delay_buffer == 0:
             msg = "You are first in the waiting queue. Please stay near the waiting area."
         else:
@@ -591,9 +700,11 @@ class QueueEngineService:
             queue_position=pos_info.queue_position,
             patients_ahead=ahead,
             estimated_waiting_minutes=est,
+            estimate_available=True,
+            availability_note=delay_note,
             calculation_basis=basis,
             consultation_duration_assumed_mins=avg_mins,
-            doctor_name=token.doctor.name,
+            doctor_name=doctor.name,
             doctor_availability_status=doc_status,
             doctor_delay_minutes_added=delay_buffer,
             is_consultation_in_progress=is_consulting,
@@ -607,13 +718,26 @@ class QueueEngineService:
 
     @staticmethod
     def _build_tracking_summary(db: Session, token: QueueToken) -> TokenTrackingSummaryResponse:
-        token_detail = TokenService.get_token_by_id(db=db, token_id=token.id)
-        pos_info = QueueEngineService._build_position_response(db=db, token=token)
-        wait_info = QueueEngineService._build_waiting_time_response(
-            db=db, token=token, pos_info=pos_info
+        """
+        Consolidated tracking summary using <=4 eager queries total (N2 fix).
+        Eliminates previous ~10+ sequential database roundtrips.
+        """
+        token_detail = TokenService._serialize_token_detail(token)
+        active_tokens = QueueEngineService._get_active_department_tokens(
+            db, token.clinic_id, token.department_id, token.token_date
+        )
+        pos_info, active_consult = QueueEngineService._compute_position_from_snapshot(
+            token, active_tokens
         )
         eff_settings = QueueEngineService._get_effective_settings(
-            db, token.clinic_id, token.department_id
+            db, token.clinic_id, token.department_id, department_obj=token.department
+        )
+        wait_info = QueueEngineService._build_waiting_time_response(
+            db,
+            token,
+            pos_info=pos_info,
+            active_consult=active_consult,
+            eff_settings=eff_settings,
         )
         dept = token.department
         doc = token.doctor
@@ -652,7 +776,16 @@ class QueueEngineService:
                 detail="Please enter a valid token number such as GM-001 (letters, numbers, hyphen only).",
             )
 
-        query = db.query(QueueToken).filter(func.upper(QueueToken.token_number) == cleaned)
+        query = (
+            db.query(QueueToken)
+            .options(
+                joinedload(QueueToken.clinic),
+                joinedload(QueueToken.department),
+                joinedload(QueueToken.doctor),
+                joinedload(QueueToken.patient),
+            )
+            .filter(func.upper(QueueToken.token_number) == cleaned)
+        )
         if clinic_id:
             query = query.filter(QueueToken.clinic_id == clinic_id)
         if department_id:
@@ -670,7 +803,7 @@ class QueueEngineService:
         return QueueEngineService._build_tracking_summary(db, token)
 
     # -----------------------------------------------------------------------
-    # Department Queue Overview
+    # Department Queue Overview (Eager Loaded, Zero N+1)
     # -----------------------------------------------------------------------
 
     @staticmethod
@@ -680,11 +813,19 @@ class QueueEngineService:
         dept = QueueEngineService._get_department_or_404(db, department_id)
         clinic = dept.clinic
         resolved_date = target_date or get_clinic_date(clinic.timezone if clinic else "Asia/Kolkata")
-        eff_settings = QueueEngineService._get_effective_settings(db, clinic.id, dept.id)
+        eff_settings = QueueEngineService._get_effective_settings(
+            db, clinic.id, dept.id, department_obj=dept
+        )
         grace_mins = int(eff_settings["grace_period_minutes"])
+        now_ts = now_utc()
 
+        # Single eager query loads patient & doctor per token (eliminates N+1!)
         tokens = (
             db.query(QueueToken)
+            .options(
+                joinedload(QueueToken.patient),
+                joinedload(QueueToken.doctor),
+            )
             .filter(
                 QueueToken.clinic_id == clinic.id,
                 QueueToken.department_id == dept.id,
@@ -714,7 +855,7 @@ class QueueEngineService:
         cancelled_tokens = [t for t in tokens if t.status == "CANCELLED"]
         missed_tokens = sorted(
             [t for t in tokens if t.status == "MISSED"],
-            key=lambda t: ensure_utc(t.missed_at or t.updated_at or t.registration_time) or now_utc(),
+            key=lambda t: ensure_utc(t.missed_at or t.updated_at or t.registration_time) or now_ts,
             reverse=True,
         )
 
@@ -726,6 +867,7 @@ class QueueEngineService:
                 patients_ahead=0,
                 estimated_wait=0,
                 grace_minutes=grace_mins,
+                now_ts=now_ts,
             )
 
         called_patient_items = [
@@ -735,6 +877,7 @@ class QueueEngineService:
                 patients_ahead=len(ready_tokens) + idx,
                 estimated_wait=0,
                 grace_minutes=grace_mins,
+                now_ts=now_ts,
             )
             for idx, ct in enumerate(called_tokens)
         ]
@@ -746,12 +889,14 @@ class QueueEngineService:
                 patients_ahead=idx,
                 estimated_wait=0,
                 grace_minutes=grace_mins,
+                now_ts=now_ts,
             )
             for idx, rt in enumerate(ready_tokens)
         ]
 
         current_called_item = called_patient_items[0] if called_patient_items else None
         current_ready_item = ready_patient_items[0] if ready_patient_items else None
+        grace_expired_count = sum(1 for item in called_patient_items if item.is_grace_expired)
 
         avg_mins_cache: Dict[uuid.UUID, int] = {}
         waiting_items: List[QueuePatientItem] = []
@@ -760,33 +905,41 @@ class QueueEngineService:
         active_consult = in_consult_tokens[0] if in_consult_tokens else None
 
         for idx, wt in enumerate(waiting_tokens):
-            if wt.doctor_id not in avg_mins_cache:
-                avg_mins_cache[wt.doctor_id], _ = QueueEngineService._get_average_consult_duration_minutes(
-                    db,
-                    wt.doctor_id,
-                    default_minutes_override=int(eff_settings["default_consultation_minutes"]),
-                )
-            avg_m = avg_mins_cache[wt.doctor_id]
-            ahead = ahead_offset + idx
-            est = ahead * avg_m
-            if is_consult_active and active_consult and active_consult.consultation_started_at:
-                started_utc = ensure_utc(active_consult.consultation_started_at)
-                elapsed_mins = max(0.0, (now_utc() - started_utc).total_seconds() / 60.0)
-                est += max(1, round(avg_m - elapsed_mins))
-            elif is_consult_active:
-                est += max(1, round(avg_m / 2))
-
             doc = wt.doctor
-            if doc and getattr(doc, "availability_status", "AVAILABLE") == "DELAYED" and doc.estimated_delay_minutes:
-                est += int(doc.estimated_delay_minutes)
+            doc_status = getattr(doc, "availability_status", "AVAILABLE") if doc else "AVAILABLE"
+            ahead = ahead_offset + idx
+
+            # N8: Do not show misleading waiting minutes if queue paused or doctor unavailable/on break
+            if dept.is_queue_paused or doc_status in BLOCKED_FOR_NEW_CONSULT_STATUSES:
+                est_value: Optional[int] = None
+            else:
+                if wt.doctor_id not in avg_mins_cache:
+                    avg_mins_cache[wt.doctor_id], _ = QueueEngineService._get_average_consult_duration_minutes(
+                        db,
+                        wt.doctor_id,
+                        default_minutes_override=int(eff_settings["default_consultation_minutes"]),
+                    )
+                avg_m = avg_mins_cache[wt.doctor_id]
+                est = ahead * avg_m
+                if is_consult_active and active_consult and active_consult.consultation_started_at:
+                    started_utc = ensure_utc(active_consult.consultation_started_at)
+                    elapsed_mins = max(0.0, (now_ts - started_utc).total_seconds() / 60.0)
+                    est += max(1, round(avg_m - elapsed_mins))
+                elif is_consult_active:
+                    est += max(1, round(avg_m / 2))
+
+                if doc and doc_status == "DELAYED" and doc.estimated_delay_minutes:
+                    est += int(doc.estimated_delay_minutes)
+                est_value = max(0, int(est))
 
             waiting_items.append(
                 QueueEngineService._serialize_patient_item(
                     wt,
                     queue_position=ahead + 1,
                     patients_ahead=ahead,
-                    estimated_wait=max(0, int(est)),
+                    estimated_wait=est_value,
                     grace_minutes=grace_mins,
+                    now_ts=now_ts,
                 )
             )
 
@@ -797,6 +950,7 @@ class QueueEngineService:
                 patients_ahead=0,
                 estimated_wait=None,
                 grace_minutes=grace_mins,
+                now_ts=now_ts,
             )
             for mt in missed_tokens
         ]
@@ -808,16 +962,16 @@ class QueueEngineService:
                 patients_ahead=0,
                 estimated_wait=None,
                 grace_minutes=grace_mins,
+                now_ts=now_ts,
             )
             for ct in cancelled_tokens
         ]
 
-        dept_doctors = (
-            db.query(Doctor)
-            .filter(Doctor.department_id == dept.id)
-            .order_by(Doctor.name.asc())
-            .all()
-        )
+        dept_doctors = sorted(dept.doctors or [], key=lambda d: d.name or "")
+        any_doctor_available = any(
+            getattr(d, "availability_status", "AVAILABLE") not in BLOCKED_FOR_NEW_CONSULT_STATUSES
+            for d in dept_doctors
+        ) if dept_doctors else True
 
         return DepartmentQueueResponse(
             department_id=dept.id,
@@ -830,6 +984,8 @@ class QueueEngineService:
             pause_reason=dept.pause_reason,
             paused_at=dept.paused_at,
             grace_period_minutes=grace_mins,
+            grace_expired_count=grace_expired_count,
+            is_any_doctor_available=any_doctor_available,
             doctors=[DoctorResponse.model_validate(d) for d in dept_doctors],
             total_registered=len(tokens),
             waiting_count=len(waiting_tokens),
@@ -847,11 +1003,11 @@ class QueueEngineService:
             missed_patients=missed_items,
             cancelled_patients=cancelled_items,
             waiting_patients=waiting_items,
-            last_updated_at=now_utc(),
+            last_updated_at=now_ts,
         )
 
     # -----------------------------------------------------------------------
-    # Concurrency-Safe Queue State Transitions (Checkpoints 3 & 4)
+    # Concurrency-Safe Queue State Transitions (Checkpoints 3 & 4 + N1/N7/N14)
     # -----------------------------------------------------------------------
 
     @staticmethod
@@ -872,11 +1028,20 @@ class QueueEngineService:
             )
 
         bind = db.get_bind()
-        query = db.query(QueueToken).filter(
-            QueueToken.clinic_id == dept.clinic_id,
-            QueueToken.department_id == dept.id,
-            QueueToken.token_date == today_date,
-            QueueToken.status == "WAITING",
+        query = (
+            db.query(QueueToken)
+            .options(
+                joinedload(QueueToken.doctor),
+                joinedload(QueueToken.patient),
+                joinedload(QueueToken.clinic),
+                joinedload(QueueToken.department),
+            )
+            .filter(
+                QueueToken.clinic_id == dept.clinic_id,
+                QueueToken.department_id == dept.id,
+                QueueToken.token_date == today_date,
+                QueueToken.status == "WAITING",
+            )
         )
         if bind.dialect.name == "postgresql":
             query = query.with_for_update(skip_locked=True)
@@ -891,7 +1056,33 @@ class QueueEngineService:
             )
 
         ordered_candidates = sorted(candidates, key=QueueEngineService._priority_fifo_key)
-        selected = ordered_candidates[0]
+
+        # N1: Prevent calling patients whose doctor is UNAVAILABLE or ON_BREAK
+        eligible_candidates = [
+            c
+            for c in ordered_candidates
+            if not c.doctor
+            or getattr(c.doctor, "availability_status", "AVAILABLE")
+            not in BLOCKED_FOR_NEW_CONSULT_STATUSES
+        ]
+
+        if not eligible_candidates:
+            first_doc = ordered_candidates[0].doctor
+            doc_name = first_doc.name if first_doc else "The assigned doctor"
+            doc_status = (
+                first_doc.availability_status.lower().replace("_", " ")
+                if first_doc and first_doc.availability_status
+                else "unavailable"
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Cannot call next patient while {doc_name} is {doc_status}. "
+                    "Update doctor availability to AVAILABLE or DELAYED before calling patients."
+                ),
+            )
+
+        selected = eligible_candidates[0]
         prev_status = selected.status
         now = now_utc()
 
@@ -915,13 +1106,22 @@ class QueueEngineService:
             entity_type="QUEUE_TOKEN",
             entity_id=str(selected.id),
             actor=actor,
-            details={"token_number": selected.token_number, "priority_level": selected.priority_level},
+            details={
+                "token_number": selected.token_number,
+                "clinic_id": str(dept.clinic_id),
+                "department_id": str(dept.id),
+                "doctor_id": str(selected.doctor_id),
+                "previous_status": prev_status,
+                "new_status": "CALLED",
+                "priority_level": selected.priority_level,
+            },
         )
         db.commit()
         db.refresh(selected)
 
-        # Fault-isolated notification dispatch (TOKEN_CALLED + TURN_APPROACHING for threshold)
-        eff_settings = QueueEngineService._get_effective_settings(db, dept.clinic_id, dept.id)
+        eff_settings = QueueEngineService._get_effective_settings(
+            db, dept.clinic_id, dept.id, department_obj=dept
+        )
         NotificationService.dispatch_token_notification(
             db,
             token=selected,
@@ -999,7 +1199,13 @@ class QueueEngineService:
             entity_type="QUEUE_TOKEN",
             entity_id=str(token.id),
             actor=actor,
-            details={"token_number": token.token_number},
+            details={
+                "token_number": token.token_number,
+                "clinic_id": str(token.clinic_id),
+                "department_id": str(token.department_id),
+                "previous_status": prev,
+                "new_status": "READY",
+            },
         )
         db.commit()
         db.refresh(token)
@@ -1066,7 +1272,14 @@ class QueueEngineService:
             entity_type="QUEUE_TOKEN",
             entity_id=str(token.id),
             actor=actor,
-            details={"token_number": token.token_number, "doctor_id": str(token.doctor_id)},
+            details={
+                "token_number": token.token_number,
+                "clinic_id": str(token.clinic_id),
+                "department_id": str(token.department_id),
+                "doctor_id": str(token.doctor_id),
+                "previous_status": prev,
+                "new_status": "IN_CONSULTATION",
+            },
         )
         db.commit()
         db.refresh(token)
@@ -1119,7 +1332,14 @@ class QueueEngineService:
             entity_type="QUEUE_TOKEN",
             entity_id=str(token.id),
             actor=actor,
-            details={"token_number": token.token_number},
+            details={
+                "token_number": token.token_number,
+                "clinic_id": str(token.clinic_id),
+                "department_id": str(token.department_id),
+                "doctor_id": str(token.doctor_id),
+                "previous_status": prev,
+                "new_status": "COMPLETED",
+            },
         )
         db.commit()
         db.refresh(token)
@@ -1140,7 +1360,7 @@ class QueueEngineService:
         )
 
     # -----------------------------------------------------------------------
-    # Checkpoint 4: Missed Turns, Grace Period, Late Re-Entry & Cancellation
+    # Missed Turns, Grace Period, Late Re-Entry & Cancellation (N7 + N10)
     # -----------------------------------------------------------------------
 
     @staticmethod
@@ -1153,6 +1373,11 @@ class QueueEngineService:
         actor: Optional[StaffUser] = None,
     ) -> TokenActionResponse:
         token = QueueEngineService._get_token_or_404(db, token_id)
+        if token.status == "MISSED":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Token {token.token_number} has already been marked MISSED.",
+            )
         if token.status != "CALLED":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1163,7 +1388,7 @@ class QueueEngineService:
             )
 
         eff_settings = QueueEngineService._get_effective_settings(
-            db, token.clinic_id, token.department_id
+            db, token.clinic_id, token.department_id, department_obj=token.department
         )
         grace_minutes = int(eff_settings["grace_period_minutes"])
         now = now_utc()
@@ -1216,6 +1441,10 @@ class QueueEngineService:
             reason=reason or "Grace period expired",
             details={
                 "token_number": token.token_number,
+                "clinic_id": str(token.clinic_id),
+                "department_id": str(token.department_id),
+                "previous_status": prev,
+                "new_status": "MISSED",
                 "called_at": called_utc.isoformat(),
                 "grace_minutes": grace_minutes,
                 "override": force_override and elapsed_seconds < required_seconds,
@@ -1280,7 +1509,7 @@ class QueueEngineService:
         now = now_utc()
         token.status = "WAITING"
         token.reentered_at = now
-        token.queue_entered_at = now  # Placed at current position within priority tier
+        token.queue_entered_at = now
         token.called_at = None
         token.updated_at = now
 
@@ -1301,7 +1530,13 @@ class QueueEngineService:
             entity_id=str(token.id),
             actor=actor,
             reason=reason or "Late arrival re-entry",
-            details={"token_number": token.token_number},
+            details={
+                "token_number": token.token_number,
+                "clinic_id": str(token.clinic_id),
+                "department_id": str(token.department_id),
+                "previous_status": prev,
+                "new_status": "WAITING",
+            },
         )
         db.commit()
         db.refresh(token)
@@ -1364,7 +1599,13 @@ class QueueEngineService:
             entity_id=str(token.id),
             actor=actor,
             reason=cleaned_reason,
-            details={"token_number": token.token_number, "previous_status": prev},
+            details={
+                "token_number": token.token_number,
+                "clinic_id": str(token.clinic_id),
+                "department_id": str(token.department_id),
+                "previous_status": prev,
+                "new_status": "CANCELLED",
+            },
         )
         db.commit()
         db.refresh(token)
@@ -1385,7 +1626,7 @@ class QueueEngineService:
         )
 
     # -----------------------------------------------------------------------
-    # Checkpoint 4: Emergency Priority & Queue Pause / Doctor Availability
+    # Emergency Priority & Queue Pause / Doctor Availability
     # -----------------------------------------------------------------------
 
     @staticmethod
@@ -1438,7 +1679,13 @@ class QueueEngineService:
             entity_id=str(token.id),
             actor=actor,
             reason=cleaned_reason,
-            details={"token_number": token.token_number},
+            details={
+                "token_number": token.token_number,
+                "clinic_id": str(token.clinic_id),
+                "department_id": str(token.department_id),
+                "status": token.status,
+                "priority_level": 1,
+            },
         )
         db.commit()
         db.refresh(token)
@@ -1489,7 +1736,13 @@ class QueueEngineService:
             entity_id=str(token.id),
             actor=actor,
             reason=cleaned_reason,
-            details={"token_number": token.token_number},
+            details={
+                "token_number": token.token_number,
+                "clinic_id": str(token.clinic_id),
+                "department_id": str(token.department_id),
+                "status": token.status,
+                "priority_level": 0,
+            },
         )
         db.commit()
         db.refresh(token)
@@ -1527,7 +1780,12 @@ class QueueEngineService:
             entity_id=str(dept.id),
             actor=actor,
             reason=cleaned_reason,
-            details={"department_code": dept.code},
+            details={
+                "clinic_id": str(dept.clinic_id),
+                "department_id": str(dept.id),
+                "department_code": dept.code,
+                "is_queue_paused": True,
+            },
         )
         db.commit()
         db.refresh(dept)
@@ -1577,7 +1835,12 @@ class QueueEngineService:
             entity_type="DEPARTMENT",
             entity_id=str(dept.id),
             actor=actor,
-            details={"department_code": dept.code},
+            details={
+                "clinic_id": str(dept.clinic_id),
+                "department_id": str(dept.id),
+                "department_code": dept.code,
+                "is_queue_paused": False,
+            },
         )
         db.commit()
         db.refresh(dept)
@@ -1618,18 +1881,25 @@ class QueueEngineService:
         reason: Optional[str] = None,
         actor: Optional[StaffUser] = None,
     ) -> Doctor:
-        doctor = db.query(Doctor).filter(Doctor.id == doctor_id).first()
+        doctor = (
+            db.query(Doctor)
+            .options(joinedload(Doctor.clinic), joinedload(Doctor.department))
+            .filter(Doctor.id == doctor_id)
+            .first()
+        )
         if not doctor:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Doctor with ID '{doctor_id}' not found.",
+                detail="Requested doctor record was not found.",
             )
         if availability_status not in VALID_DOCTOR_STATUSES:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Unsupported availability status '{availability_status}'.",
             )
-        if availability_status == "DELAYED" and (estimated_delay_minutes is None or estimated_delay_minutes <= 0):
+        if availability_status == "DELAYED" and (
+            estimated_delay_minutes is None or estimated_delay_minutes <= 0
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Estimated delay minutes (> 0) must be specified when marking a doctor DELAYED.",
@@ -1638,8 +1908,13 @@ class QueueEngineService:
         prev_status = doctor.availability_status or "AVAILABLE"
         now = now_utc()
         doctor.availability_status = availability_status
-        doctor.availability_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
-        doctor.estimated_delay_minutes = estimated_delay_minutes if availability_status == "DELAYED" else None
+        doctor.is_available = availability_status not in BLOCKED_FOR_NEW_CONSULT_STATUSES
+        doctor.availability_reason = (
+            reason.strip() if isinstance(reason, str) and reason.strip() else None
+        )
+        doctor.estimated_delay_minutes = (
+            estimated_delay_minutes if availability_status == "DELAYED" else None
+        )
         doctor.expected_return_at = expected_return_at
         doctor.availability_updated_at = now
         doctor.updated_at = now
@@ -1665,6 +1940,9 @@ class QueueEngineService:
             actor=actor,
             reason=doctor.availability_reason,
             details={
+                "doctor_name": doctor.name,
+                "clinic_id": str(doctor.clinic_id),
+                "department_id": str(doctor.department_id),
                 "previous_status": prev_status,
                 "new_status": availability_status,
                 "estimated_delay_minutes": doctor.estimated_delay_minutes,
@@ -1673,7 +1951,6 @@ class QueueEngineService:
         db.commit()
         db.refresh(doctor)
 
-        # Notify affected waiting/called/ready tokens on DELAYED or UNAVAILABLE/ON_BREAK
         msg_type = None
         if availability_status == "DELAYED":
             msg_type = "DOCTOR_DELAYED"
@@ -1685,6 +1962,12 @@ class QueueEngineService:
             today_date = get_clinic_date(clinic_tz)
             affected_tokens = (
                 db.query(QueueToken)
+                .options(
+                    joinedload(QueueToken.patient),
+                    joinedload(QueueToken.clinic),
+                    joinedload(QueueToken.department),
+                    joinedload(QueueToken.doctor),
+                )
                 .filter(
                     QueueToken.doctor_id == doctor.id,
                     QueueToken.token_date == today_date,
@@ -1715,7 +1998,7 @@ class QueueEngineService:
         if not doctor:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Doctor with ID '{doctor_id}' not found.",
+                detail="Requested doctor record was not found.",
             )
         rows = (
             db.query(DoctorAvailabilityHistory)
@@ -1725,10 +2008,6 @@ class QueueEngineService:
             .all()
         )
         return [DoctorAvailabilityHistoryItem.model_validate(r) for r in rows]
-
-    # -----------------------------------------------------------------------
-    # Operational Settings Management (Grace period, Thresholds, Simulation)
-    # -----------------------------------------------------------------------
 
     @staticmethod
     def get_operational_settings(
@@ -1834,6 +2113,8 @@ class QueueEngineService:
             entity_id=str(row.id),
             actor=actor,
             details={
+                "clinic_id": str(row.clinic_id) if row.clinic_id else None,
+                "department_id": str(row.department_id) if row.department_id else None,
                 "grace_period_minutes": row.grace_period_minutes,
                 "approaching_threshold": row.approaching_threshold,
                 "default_consultation_minutes": row.default_consultation_minutes,

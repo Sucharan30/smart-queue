@@ -7,50 +7,50 @@ const Footer = () => {
   const { dict, format } = useI18n();
   const f = dict.footer;
   return (
-    <footer className="bg-slate-900 text-slate-300 border-t border-slate-800 mt-auto">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-16">
+    <footer className="bg-slate-900 dark:bg-slate-950 text-slate-300 border-t border-slate-800 dark:border-slate-800/80 mt-auto">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-14">
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8 lg:gap-12">
           {/* Brand & Purpose */}
-          <div className="space-y-4 lg:col-span-1">
+          <div className="space-y-3 lg:col-span-1">
             <div className="flex items-center space-x-2.5 text-white">
-              <div className="h-9 w-9 rounded-lg bg-teal-600 flex items-center justify-center text-white shadow-sm">
+              <div className="h-9 w-9 rounded-lg bg-teal-700 flex items-center justify-center text-white">
                 <HeartPulse className="h-5 w-5" />
               </div>
-              <span className="text-lg font-bold tracking-tight">The Cost of Waiting</span>
+              <span className="text-lg font-bold tracking-tight">{dict.brand.title}</span>
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">
-              An intelligent, transparent queue coordination platform for public hospital outpatient departments, reducing wait anxiety, protecting daily-wage incomes, and cutting waiting room congestion.
+              {f.description}
             </p>
             <div className="flex items-center space-x-2 text-xs text-teal-400 font-medium pt-1">
-              <ShieldCheck className="h-4 w-4" />
-              <span>Public Healthcare Technology Initiative</span>
+              <ShieldCheck className="h-4 w-4 shrink-0" />
+              <span>{f.tagline}</span>
             </div>
           </div>
 
           {/* Patient Services */}
           <div>
             <h4 className="text-xs uppercase font-bold text-slate-200 tracking-wider mb-3">
-              Patient Services
+              {f.patientServicesTitle}
             </h4>
             <ul className="space-y-2 text-xs">
               <li>
                 <Link to="/register" className="text-slate-400 hover:text-teal-400 transition-colors">
-                  Walk-in Queue Registration
+                  {f.walkInReg}
                 </Link>
               </li>
               <li>
                 <Link to="/track" className="text-slate-400 hover:text-teal-400 transition-colors">
-                  Live Queue Token Tracker
+                  {f.liveTokenTracker}
                 </Link>
               </li>
               <li>
                 <a href="/#how-it-works" className="text-slate-400 hover:text-teal-400 transition-colors">
-                  Patient Journey Guide
+                  {f.patientJourneyGuide}
                 </a>
               </li>
               <li>
                 <a href="/#problem" className="text-slate-400 hover:text-teal-400 transition-colors">
-                  Understanding Waiting Uncertainty
+                  {f.waitingUncertainty}
                 </a>
               </li>
             </ul>
@@ -59,27 +59,27 @@ const Footer = () => {
           {/* Hospital Staff & Institutional */}
           <div>
             <h4 className="text-xs uppercase font-bold text-slate-200 tracking-wider mb-3">
-              Hospital Operations
+              {f.hospitalOpsTitle}
             </h4>
             <ul className="space-y-2 text-xs">
               <li>
                 <Link to="/staff" className="text-slate-400 hover:text-teal-400 transition-colors">
-                  Outpatient Staff Console
+                  {f.staffConsole}
                 </Link>
               </li>
               <li>
                 <a href="/#impact" className="text-slate-400 hover:text-teal-400 transition-colors">
-                  Public Health Impact Metrics
+                  {f.impactMetrics}
                 </a>
               </li>
               <li>
                 <a href="/#about" className="text-slate-400 hover:text-teal-400 transition-colors">
-                  Institutional Partners & Clinics
+                  {f.partnersClinics}
                 </a>
               </li>
               <li>
-                <span className="text-slate-500">
-                  Doctor & Nurse Coordination
+                <span className="text-slate-400">
+                  {f.doctorCoord}
                 </span>
               </li>
             </ul>
@@ -88,14 +88,14 @@ const Footer = () => {
           {/* Public Hospital Notice */}
           <div className="space-y-3">
             <h4 className="text-xs uppercase font-bold text-slate-200 tracking-wider mb-3">
-              Patient Advisory
+              {f.advisoryTitle}
             </h4>
-            <div className="p-3.5 rounded-xl bg-slate-800/80 border border-slate-700/60 text-xs text-slate-400 leading-relaxed">
-              <p className="text-slate-300 font-semibold mb-1 flex items-center space-x-1">
-                <Clock className="h-3.5 w-3.5 text-teal-400" />
-                <span>Estimated Wait Notice</span>
+            <div className="p-3.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs text-slate-400 leading-relaxed">
+              <p className="text-slate-200 font-semibold mb-1 flex items-center space-x-1.5">
+                <Clock className="h-3.5 w-3.5 text-teal-400 shrink-0" />
+                <span>{f.advisorySubtitle}</span>
               </p>
-              Estimated waiting times are approximate indicators based on clinic flow. Patients should remain within hospital premises for their turn call.
+              {f.advisoryBody}
             </div>
           </div>
         </div>

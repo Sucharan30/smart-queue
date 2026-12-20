@@ -1,8 +1,16 @@
-from app.schemas.health import HealthResponse, ReadinessResponse
+from app.schemas.health import (
+    HealthResponse,
+    ReadinessResponse,
+    AdminSystemDiagnosticsResponse,
+)
 from app.schemas.clinic import ClinicResponse
 from app.schemas.department import DepartmentResponse
 from app.schemas.doctor import DoctorResponse
-from app.schemas.patient import PatientRegisterRequest
+from app.schemas.patient import (
+    PatientRegisterRequest,
+    WhatsAppConsentUpdateRequest,
+    WhatsAppConsentResponse,
+)
 from app.schemas.token import (
     RegistrationResponse,
     TokenDetailResponse,
@@ -47,10 +55,13 @@ from app.schemas.operations import (
 __all__ = [
     "HealthResponse",
     "ReadinessResponse",
+    "AdminSystemDiagnosticsResponse",
     "ClinicResponse",
     "DepartmentResponse",
     "DoctorResponse",
     "PatientRegisterRequest",
+    "WhatsAppConsentUpdateRequest",
+    "WhatsAppConsentResponse",
     "RegistrationResponse",
     "TokenDetailResponse",
     "TokenEventResponse",

@@ -105,6 +105,8 @@ class NotificationAttemptItem(BaseModel):
     attempt_number: int
     provider: str
     status: str
+    external_message_id: Optional[str] = None
+    provider_error_code: Optional[str] = None
     error_message: Optional[str] = None
     attempted_at: UTCDatetime
 
@@ -114,19 +116,29 @@ class NotificationLogItem(BaseModel):
 
     id: uuid.UUID
     token_id: uuid.UUID
+    token_number: Optional[str] = None
+    patient_name: Optional[str] = None
+    department_name: Optional[str] = None
     channel: str
     provider: str
     message_type: str
+    template_name: Optional[str] = None
     language: str
     recipient_masked: Optional[str] = None
     message_content: Optional[str] = None
     delivery_status: str
+    consent_captured: bool = False
+    external_message_id: Optional[str] = None
+    provider_error_code: Optional[str] = None
     error_message: Optional[str] = None
     retry_count: int
     max_retries: int
     next_retry_at: OptionalUTCDatetime = None
     sent_at: OptionalUTCDatetime = None
     delivered_at: OptionalUTCDatetime = None
+    read_at: OptionalUTCDatetime = None
+    failed_at: OptionalUTCDatetime = None
+    updated_at: OptionalUTCDatetime = None
     created_at: UTCDatetime
     attempts: List[NotificationAttemptItem] = Field(default_factory=list)
 
@@ -134,13 +146,23 @@ class NotificationLogItem(BaseModel):
 class TokenNotificationFeedResponse(BaseModel):
     token_id: uuid.UUID
     token_number: str
+    whatsapp_opt_in: bool = False
+    whatsapp_consent_updated_at: OptionalUTCDatetime = None
+    provider: str = "MOCK_WHATSAPP"
     is_simulation: bool = True
     simulation_banner: str = "WhatsApp Simulation — No real message sent."
     notifications: List[NotificationLogItem] = Field(default_factory=list)
 
 
 class NotificationRetryRequest(BaseModel):
-    clear_simulation_failure: bool = True
+    clear_simulation_failure: bool = False
+
+
+class NotificationOutboxProcessResponse(BaseModel):
+    processed_count: int
+    sent_count: int = 0
+    failed_count: int = 0
+    skipped_count: int = 0
 
 
 # ---------------------------------------------------------------------------

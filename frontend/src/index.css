@@ -17,15 +17,19 @@ body {
   overflow-x: hidden;
 }
 
+.dark {
+  color-scheme: dark;
+}
+
 /* Smooth arrival highlight animation when clicking header anchor options */
 @keyframes sectionHighlightGlow {
   0% {
-    box-shadow: 0 0 0 4px rgba(20, 184, 166, 0.4), 0 10px 25px -5px rgba(20, 184, 166, 0.15);
-    background-color: rgba(240, 253, 250, 0.6); /* teal-50 */
+    box-shadow: 0 0 0 3px rgba(20, 184, 166, 0.35);
+    background-color: rgba(20, 184, 166, 0.08);
   }
   60% {
-    box-shadow: 0 0 0 2px rgba(20, 184, 166, 0.2), 0 4px 12px -2px rgba(20, 184, 166, 0.1);
-    background-color: rgba(240, 253, 250, 0.3);
+    box-shadow: 0 0 0 1px rgba(20, 184, 166, 0.18);
+    background-color: rgba(20, 184, 166, 0.04);
   }
   100% {
     box-shadow: none;
@@ -34,7 +38,6 @@ body {
 }
 
 .section-highlight {
-  animation: sectionHighlightGlow 2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  border-radius: 1.5rem;
-  transition: all 0.5s ease-out;
+  animation: sectionHighlightGlow 1.6s ease-out forwards;
+  border-radius: 1rem;
 }

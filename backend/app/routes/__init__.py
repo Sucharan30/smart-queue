@@ -11,6 +11,7 @@ from app.routes.patients import router as patients_router
 from app.routes.tokens import router as tokens_router
 from app.routes.registrations import router as registrations_router
 from app.routes.queues import router as queues_router
+from app.routes.webhooks import router as webhooks_router
 
 api_router = APIRouter()
 api_router.include_router(health_router)
@@ -25,5 +26,6 @@ api_router.include_router(patients_router)
 api_router.include_router(tokens_router)
 api_router.include_router(registrations_router)
 api_router.include_router(queues_router)
+api_router.include_router(webhooks_router)
 
 __all__ = ["api_router"]
